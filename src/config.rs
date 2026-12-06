@@ -9,17 +9,32 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Default Twir base URL. Can be overridden via `TWIR_ORIGIN` or in Settings.
+/// Default Twir base URL. Can be overridden via `.env` / `TWIR_ORIGIN` or in Settings.
 pub const DEFAULT_TWIR_ORIGIN: &str = "https://twir.app";
 
-/// Default Twir OAuth client ID (compiled-in via `TWIR_OAUTH_CLIENT_ID` at build time if set).
+/// Default Twir origin baked at build time (via `.env` or `TWIR_ORIGIN`).
+pub const COMPILED_TWIR_ORIGIN: Option<&str> = option_env!("TWIR_ORIGIN");
+
+/// Default Twir OAuth client ID baked at build time (via `.env` or `TWIR_OAUTH_CLIENT_ID`).
 pub const COMPILED_OAUTH_CLIENT_ID: Option<&str> = option_env!("TWIR_OAUTH_CLIENT_ID");
 
-/// Default Discord Application ID for Rich Presence (compiled-in via `TWIR_DISCORD_APP_ID` if set).
+/// Default Discord Application ID baked at build time (via `.env` or `TWIR_DISCORD_APP_ID`).
 pub const COMPILED_DISCORD_APP_ID: Option<&str> = option_env!("TWIR_DISCORD_APP_ID");
 
-/// Default Velopack S3/HTTP feed URL (compiled-in via `TWIR_UPDATE_URL` if set).
+/// Default Velopack S3/HTTP feed URL baked at build time (via `.env` or `TWIR_UPDATE_URL`).
 pub const COMPILED_UPDATE_URL: Option<&str> = option_env!("TWIR_UPDATE_URL");
+
+fn env_or_compiled(key: &str, compiled: Option<&str>) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            compiled
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
 
 /// Which music source drives Discord Rich Presence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,14 +98,9 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            twir_origin: std::env::var("TWIR_ORIGIN")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
+            twir_origin: env_or_compiled("TWIR_ORIGIN", COMPILED_TWIR_ORIGIN)
                 .unwrap_or_else(|| DEFAULT_TWIR_ORIGIN.to_owned()),
-            oauth_client_id: std::env::var("TWIR_OAUTH_CLIENT_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| COMPILED_OAUTH_CLIENT_ID.map(ToOwned::to_owned))
+            oauth_client_id: env_or_compiled("TWIR_OAUTH_CLIENT_ID", COMPILED_OAUTH_CLIENT_ID)
                 .unwrap_or_default(),
             channel_id: None,
             channel_label: None,
@@ -98,22 +108,38 @@ impl Default for AppConfig {
             volume: 50,
             ytdlp_path: String::new(),
             discord_rpc_enabled: true,
-            discord_app_id: std::env::var("TWIR_DISCORD_APP_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| COMPILED_DISCORD_APP_ID.map(ToOwned::to_owned))
+            discord_app_id: env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID)
                 .unwrap_or_default(),
             presence_source: PresenceSource::Auto,
-            update_feed_url: std::env::var("TWIR_UPDATE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| COMPILED_UPDATE_URL.map(ToOwned::to_owned))
+            update_feed_url: env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
                 .unwrap_or_default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Fills any empty connection/app IDs from runtime env or build-time `.env` defaults.
+    pub fn apply_compiled_defaults(&mut self) {
+        if self.twir_origin.trim().is_empty() {
+            self.twir_origin = env_or_compiled("TWIR_ORIGIN", COMPILED_TWIR_ORIGIN)
+                .unwrap_or_else(|| DEFAULT_TWIR_ORIGIN.to_owned());
+        }
+        if self.oauth_client_id.trim().is_empty()
+            && let Some(id) = env_or_compiled("TWIR_OAUTH_CLIENT_ID", COMPILED_OAUTH_CLIENT_ID)
+        {
+            self.oauth_client_id = id;
+        }
+        if self.discord_app_id.trim().is_empty()
+            && let Some(id) = env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID)
+        {
+            self.discord_app_id = id;
+        }
+        if self.update_feed_url.trim().is_empty()
+            && let Some(url) = env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
+        {
+            self.update_feed_url = url;
+        }
+    }
     /// Returns the normalized Twir origin without a trailing slash.
     pub fn normalized_origin(&self) -> String {
         let trimmed = self.twir_origin.trim().trim_end_matches('/');
@@ -194,7 +220,7 @@ impl AppStore {
 
     pub fn load_config(&self) -> AppConfig {
         let path = self.config_path();
-        match fs::read_to_string(&path) {
+        let mut cfg = match fs::read_to_string(&path) {
             Ok(raw) => match serde_json::from_str(&raw) {
                 Ok(cfg) => cfg,
                 Err(err) => {
@@ -203,7 +229,9 @@ impl AppStore {
                 }
             },
             Err(_) => AppConfig::default(),
-        }
+        };
+        cfg.apply_compiled_defaults();
+        cfg
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {

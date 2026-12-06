@@ -74,6 +74,7 @@ pub struct TwirDesktopApp {
     pub(crate) active_tab: NavTab,
     pub(crate) signed_in: bool,
     pub(crate) auth_busy: bool,
+    pub(crate) auth_show_advanced: bool,
     pub(crate) auth_error: Option<String>,
 
     pub(crate) queue: Vec<QueueItem>,
@@ -161,10 +162,9 @@ impl TwirDesktopApp {
                         }
                     }
                     PlayerEvent::TrackFailed { video_id, reason } => {
-                        tracing::warn!(video_id = %video_id, error = %reason, "track failed; marking unplayable");
-                        let _ = event_api.song_requests_skip_unplayable(&video_id).await;
+                        tracing::warn!(video_id = %video_id, error = %reason, "local playback failed");
                         let _ = event_bg_tx.send(BgEvent::ActionError(format!(
-                            "Skipped unplayable track ({video_id}): {reason}"
+                            "Playback error ({video_id}): {reason}"
                         )));
                     }
                 }
@@ -273,6 +273,8 @@ impl TwirDesktopApp {
         let audio_snapshot = audio.snapshot();
         let discord_status = discord.status();
 
+        let auth_show_advanced = config.oauth_client_id.trim().is_empty();
+
         let app = Self {
             store,
             rt,
@@ -284,6 +286,7 @@ impl TwirDesktopApp {
             active_tab: NavTab::Player,
             signed_in,
             auth_busy: false,
+            auth_show_advanced,
             auth_error: None,
             queue: Vec::new(),
             remote_playback: None,

@@ -28,18 +28,26 @@ Native [GPUI](https://www.gpui.rs/) desktop companion for [Twir](https://twir.ap
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create an app named **Twir** (or your preferred display name).
 2. Copy the **Application ID** and enter it in **Discord RPC** settings (or export `TWIR_DISCORD_APP_ID`).
 
-### 3. Run Locally
+### 3. Configure `.env` (baked at build time)
+
+Copy `.env.example` to `.env` and set your public OAuth Client ID and Discord Application ID:
+
+```bash
+cp .env.example .env
+```
+
+`build.rs` reads `.env` (or shell environment variables) at compile time so official builds ship pre-configured:
+
+- `TWIR_ORIGIN` — default `https://twir.app`
+- `TWIR_OAUTH_CLIENT_ID` — public OAuth Client ID
+- `TWIR_DISCORD_APP_ID` — Discord Application ID
+- `TWIR_UPDATE_URL` — Velopack S3/HTTP update feed URL
+
+### 4. Run Locally
 
 ```bash
 cargo run
 ```
-
-Optional environment variables (also supported at compile time for official release builds):
-
-- `TWIR_ORIGIN` — default `https://twir.app`
-- `TWIR_OAUTH_CLIENT_ID` — default public OAuth Client ID
-- `TWIR_DISCORD_APP_ID` — default Discord Application ID
-- `TWIR_UPDATE_URL` — default Velopack S3/HTTP update feed URL
 
 ## Packaging with Velopack
 

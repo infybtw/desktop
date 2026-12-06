@@ -9,12 +9,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use rodio::{Decoder, DeviceSinkBuilder, Player};
+use stream_download::process::{ProcessStream, ProcessStreamParams, YtDlpCommand};
 use stream_download::storage::temp::TempStorageProvider;
 use stream_download::{Settings as StreamSettings, StreamDownload};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-const YTDLP_TIMEOUT: Duration = Duration::from_secs(20);
 const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,49 +461,23 @@ async fn resolve_and_open_stream(
     video_id: &str,
 ) -> Result<StreamDownload<TempStorageProvider>> {
     let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.args([
-        "--no-playlist",
-        "--no-warnings",
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio",
-        "--get-url",
-        &youtube_url,
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    // Stream audio directly through yt-dlp so YouTube's headers, JS n-sig/PO-token
+    // challenges, and throttling workarounds are handled natively (direct HTTP URLs
+    // fetched outside yt-dlp frequently return 403 Forbidden).
+    let cmd = YtDlpCommand::new(youtube_url)
+        .yt_dlp_path(ytdlp_path.as_os_str())
+        .format("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio")
+        .into_command()
+        .args(["--no-playlist", "--no-warnings"]);
 
-    let output = tokio::time::timeout(YTDLP_TIMEOUT, cmd.output())
-        .await
-        .context("yt-dlp timed out resolving audio stream")?
-        .context("failed to execute yt-dlp")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("yt-dlp failed: {}", stderr.trim());
-    }
-
-    let raw_url = String::from_utf8_lossy(&output.stdout);
-    let stream_url = raw_url
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
-        .context("yt-dlp returned no audio stream URL")?;
-
-    let parsed: url::Url = stream_url
-        .parse()
-        .context("yt-dlp returned invalid audio stream URL")?;
-
-    let reader = StreamDownload::new_http(
-        parsed,
+    let params = ProcessStreamParams::new(cmd).context("failed to spawn yt-dlp")?;
+    let reader = StreamDownload::new::<ProcessStream>(
+        params,
         TempStorageProvider::default(),
-        StreamSettings::default(),
+        StreamSettings::default().cancel_on_drop(false),
     )
     .await
-    .map_err(|err| anyhow::anyhow!("failed to stream YouTube audio: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("failed to start yt-dlp audio stream: {err}"))?;
 
     Ok(reader)
 }
@@ -592,5 +565,18 @@ mod tests {
         assert!((volume_to_linear(50) - 0.25).abs() < f32::EPSILON);
         assert_eq!(volume_to_linear(100), 1.0);
         assert_eq!(volume_to_linear(150), 1.0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network and yt-dlp"]
+    async fn streams_and_decodes_youtube_audio() -> Result<()> {
+        let ytdlp = locate_ytdlp("", Path::new("/nonexistent")).context("yt-dlp not in PATH")?;
+        let stream = resolve_and_open_stream(&ytdlp, "r6L-GUOAhGo").await?;
+        let mut decoder =
+            tokio::task::spawn_blocking(move || Decoder::try_from(std::io::BufReader::new(stream)))
+                .await??;
+        let sample = decoder.next();
+        assert!(sample.is_some(), "expected decoded PCM sample");
+        Ok(())
     }
 }
