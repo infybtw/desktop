@@ -86,6 +86,7 @@ pub enum PlayerEvent {
 struct PlaybackClock {
     base_ms: AtomicU64,
     played_frames: AtomicU64,
+    started: AtomicBool,
     paused: AtomicBool,
     cancelled: AtomicBool,
 }
@@ -95,6 +96,7 @@ impl PlaybackClock {
         Self {
             base_ms: AtomicU64::new((start_position_secs.max(0.0) * 1000.0) as u64),
             played_frames: AtomicU64::new(0),
+            started: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
         }
@@ -105,6 +107,10 @@ impl PlaybackClock {
         let played =
             self.played_frames.load(Ordering::Relaxed) as f64 / f64::from(AUDIO_SAMPLE_RATE);
         base + played
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
     }
 
     fn is_paused(&self) -> bool {
@@ -640,28 +646,38 @@ async fn run_ffmpeg_av_pipeline(
     let mut ff_cmd = Command::new(ffmpeg_path);
     ff_cmd.args(["-hide_banner", "-loglevel", "error"]);
 
+    let seek_arg = (start_position_secs > 1.0).then(|| format!("{start_position_secs:.2}"));
+
     let _yt_guard = if let Some(file_path) = cached_file {
-        if start_position_secs > 1.0 {
-            ff_cmd.args(["-ss", &format!("{start_position_secs:.2}")]);
+        // Fast keyframe input seek when reading from a local cached file.
+        if let Some(ss) = &seek_arg {
+            ff_cmd.args(["-ss", ss]);
         }
         ff_cmd.arg("-i").arg(file_path);
         None
     } else {
         let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
         let mut yt_cmd = std::process::Command::new(ytdlp_path);
+        yt_cmd.args([
+            "--no-playlist",
+            "--quiet",
+            "--no-warnings",
+            "--no-part",
+            "--no-continue",
+            "-f",
+            "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
+        ]);
+        // Fast HTTP-range mid-track start: avoids downloading/decoding 0..start_position.
+        if start_position_secs > 1.0 {
+            yt_cmd.args([
+                "--download-sections",
+                &format!("*{:.0}-inf", start_position_secs.floor()),
+                "--ffmpeg-location",
+            ]);
+            yt_cmd.arg(ffmpeg_path);
+        }
         yt_cmd
-            .args([
-                "--no-playlist",
-                "--quiet",
-                "--no-warnings",
-                "--no-part",
-                "--no-continue",
-                "-f",
-                "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
-                "-o",
-                "-",
-                &youtube_url,
-            ])
+            .args(["-o", "-", &youtube_url])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         attach_bundled_deno_arg(&mut yt_cmd);
@@ -670,24 +686,26 @@ async fn run_ffmpeg_av_pipeline(
         let mut yt_child = yt_cmd.spawn().context("spawn yt-dlp")?;
         let yt_stdout = yt_child.stdout.take().context("missing yt-dlp stdout")?;
         ff_cmd.args(["-i", "pipe:0"]);
-        if start_position_secs > 1.0 {
-            ff_cmd.args(["-ss", &format!("{start_position_secs:.2}")]);
-        }
         ff_cmd.stdin(Stdio::from(yt_stdout));
         Some(ChildGuard(yt_child))
     };
 
+    // Output 1: 48 kHz stereo f32le PCM audio over local TCP loopback.
+    ff_cmd.args([
+        "-map",
+        "0:a:0",
+        "-f",
+        "f32le",
+        "-ar",
+        &AUDIO_SAMPLE_RATE.to_string(),
+        "-ac",
+        &AUDIO_CHANNELS.to_string(),
+        &audio_endpoint,
+    ]);
+
+    // Output 2: 480x270 24fps BGRA video frames over stdout.
     ff_cmd
         .args([
-            "-map",
-            "0:a:0",
-            "-f",
-            "f32le",
-            "-ar",
-            &AUDIO_SAMPLE_RATE.to_string(),
-            "-ac",
-            &AUDIO_CHANNELS.to_string(),
-            &audio_endpoint,
             "-map",
             "0:v:0?",
             "-vf",
@@ -709,6 +727,17 @@ async fn run_ffmpeg_av_pipeline(
 
     let mut ff_child = ff_cmd.spawn().context("spawn ffmpeg")?;
     let mut ff_stdout = ff_child.stdout.take().context("missing ffmpeg stdout")?;
+    if let Some(mut ff_stderr) = ff_child.stderr.take() {
+        let vid_log = video_id.to_owned();
+        tokio::spawn(async move {
+            let mut err_buf = String::new();
+            let _ = ff_stderr.read_to_string(&mut err_buf).await;
+            let trimmed = err_buf.trim();
+            if !trimmed.is_empty() {
+                tracing::warn!(video_id = %vid_log, ffmpeg_stderr = %trimmed, "ffmpeg diagnostic");
+            }
+        });
+    }
 
     let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE_CAPACITY);
     let vid_owned = video_id.to_owned();
@@ -747,6 +776,7 @@ async fn run_ffmpeg_av_pipeline(
 
             if !samples.is_empty() && !started {
                 started = true;
+                audio_clock.started.store(true, Ordering::Relaxed);
                 let _ = audio_tx.send(AudioThreadCmd::StartBuffered {
                     video_id: vid_owned.clone(),
                     rx: pcm_rx,
@@ -783,6 +813,19 @@ async fn run_ffmpeg_av_pipeline(
             }
             let frame_pts = start_position_secs + (frame_index as f64 / VIDEO_FPS);
             frame_index += 1;
+
+            // Never stall ffmpeg's stdout pipe before audio has started (prevents dual-pipe
+            // deadlocks when seeking or muxing). Once audio starts, pace frames to audio clock.
+            if !video_clock.is_started() {
+                if let Some(rgba) =
+                    RgbaImage::from_raw(VIDEO_WIDTH, VIDEO_HEIGHT, frame_buf.clone())
+                {
+                    let render_img =
+                        Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(rgba), 1)));
+                    let _ = video_frame_tx.send(Some(render_img));
+                }
+                continue;
+            }
 
             // Wait while paused or while video is ahead of the audio clock.
             loop {
@@ -1400,7 +1443,7 @@ mod tests {
     async fn streams_video_and_audio_from_youtube() -> Result<()> {
         let ytdlp = locate_ytdlp("", Path::new("/nonexistent")).context("yt-dlp not in PATH")?;
         let ffmpeg = locate_ffmpeg(Path::new("/nonexistent")).context("ffmpeg not in PATH")?;
-        let clock = Arc::new(PlaybackClock::new(0.0));
+        let clock = Arc::new(PlaybackClock::new(104.0));
         let (audio_tx, audio_rx) = std_mpsc::channel();
         let (frame_tx, mut frame_rx) = watch::channel(None);
 
@@ -1411,7 +1454,7 @@ mod tests {
                 &ffmpeg,
                 "r6L-GUOAhGo",
                 None,
-                0.0,
+                104.0,
                 0.5,
                 clock_clone,
                 audio_tx,

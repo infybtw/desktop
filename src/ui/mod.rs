@@ -1264,7 +1264,7 @@ impl TwirDesktopApp {
         let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
 
         div()
-            .w(px(244.))
+            .w(px(212.))
             .h_full()
             .flex()
             .flex_col()

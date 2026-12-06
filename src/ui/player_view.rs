@@ -174,7 +174,7 @@ impl TwirDesktopApp {
         };
 
         div()
-            .w(px(368.))
+            .w(px(332.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -223,7 +223,7 @@ impl TwirDesktopApp {
                     .child(
                         div()
                             .w_full()
-                            .h(px(192.))
+                            .h(px(176.))
                             .rounded_md()
                             .bg(theme::bg_canvas())
                             .border_1()
@@ -503,9 +503,10 @@ impl TwirDesktopApp {
                     .border_b_1()
                     .border_color(theme::border_subtle())
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
@@ -523,7 +524,7 @@ impl TwirDesktopApp {
                                     .text_xs()
                                     .text_color(theme::ink_muted())
                                     .child(format!(
-                                        "{} tracks · {}",
+                                        "{} · {}",
                                         self.queue.len(),
                                         format_secs(total_secs)
                                     )),
@@ -532,17 +533,18 @@ impl TwirDesktopApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 Switch::new("queue-accept-requests")
-                                    .label("Accept requests")
+                                    .label("Accept")
                                     .checked(accept_requests)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.toggle_accept_requests(*checked, cx);
                                     })),
                             )
-                            .child(Button::new("sr-refresh").ghost().label("Refresh").on_click(
+                            .child(Button::new("sr-refresh").ghost().label("↻").on_click(
                                 cx.listener(|this, _, _, _| {
                                     this.trigger_background_sync();
                                 }),
