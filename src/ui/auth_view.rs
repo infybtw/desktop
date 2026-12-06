@@ -1,43 +1,51 @@
-//! Twir OAuth 2.0 PKCE login view.
+//! Twir Beta-styled OAuth 2.0 PKCE sign-in card.
 
-use gpui_kit::component::ActiveTheme as _;
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-use super::TwirDesktopApp;
+use super::{TwirDesktopApp, theme};
 
 impl TwirDesktopApp {
     pub(crate) fn render_auth_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-
         let mut card = div()
-            .w(px(500.))
+            .w(px(460.))
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
-            .rounded_xl()
-            .bg(card_bg)
+            .rounded_lg()
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(border)
+            .border_color(theme::border_subtle())
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img(Arc::clone(&self.logo_image))
+                            .size(px(36.))
+                            .rounded_full(),
+                    )
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Sign in with Twir"),
-                    )
-                    .child(div().text_sm().text_color(muted).child(
-                        "Connect your Twir account to control Song Requests and broadcast Discord Listening status.",
-                    )),
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_primary())
+                                    .child("Sign in to Twir Desktop"),
+                            )
+                            .child(div().text_xs().text_color(theme::ink_muted()).child(
+                                "Control Song Requests and broadcast Discord Listening status.",
+                            )),
+                    ),
             );
 
         if self.auth_show_advanced {
@@ -47,7 +55,12 @@ impl TwirDesktopApp {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_xs().text_color(muted).child("Twir Origin"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::ink_muted())
+                                .child("Twir Origin"),
+                        )
                         .child(Input::new(&self.origin_input)),
                 )
                 .child(
@@ -56,7 +69,7 @@ impl TwirDesktopApp {
                         .flex_col()
                         .gap_1()
                         .child(
-                            div().text_xs().text_color(muted).child(
+                            div().text_xs().text_color(theme::ink_muted()).child(
                                 "Public OAuth Client ID (callback: http://127.0.0.1/callback)",
                             ),
                         )
@@ -69,10 +82,11 @@ impl TwirDesktopApp {
                 div()
                     .p_3()
                     .rounded_md()
-                    .bg(theme.danger.opacity(0.18))
+                    .bg(theme::status_danger_bg())
                     .border_1()
-                    .border_color(theme.danger)
+                    .border_color(theme::status_danger())
                     .text_xs()
+                    .text_color(theme::status_danger_text())
                     .child(err.clone())
             }))
             .child(
@@ -81,6 +95,7 @@ impl TwirDesktopApp {
                     .items_center()
                     .justify_between()
                     .gap_3()
+                    .pt_1()
                     .child(
                         Button::new("oauth-sign-in")
                             .primary()

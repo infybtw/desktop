@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::config::{AppStore, StoredTokens};
+use crate::config::{AppStore, CachedUserProfile, StoredTokens};
 use crate::oauth::{self, OAuthError};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -189,6 +189,34 @@ struct NowPlayingResponse {
 #[derive(Debug, Deserialize)]
 struct ResolveChannelResponse {
     channel_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthUserInfoDto {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    channel_id: Option<Uuid>,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    avatar: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CurrentStreamDto {
+    #[serde(rename = "ChannelID", default)]
+    channel_id: String,
+    #[serde(rename = "UserLogin", default)]
+    user_login: String,
+    #[serde(rename = "UserName", default)]
+    user_name: String,
+    #[serde(rename = "Platform", default)]
+    platform: String,
 }
 
 #[derive(Debug)]
@@ -502,5 +530,129 @@ impl TwirClient {
         }
         let body: ResolveChannelResponse = response.json().await?;
         Ok(body.channel_id)
+    }
+
+    /// Loads the signed-in user's profile.
+    ///
+    /// Queries `/api/oauth/userinfo` when supported by the Twir backend and falls back to
+    /// `/api/v1/channels/streams/current` (returns the channel identity while live).
+    pub async fn fetch_user_profile(&self) -> Result<Option<CachedUserProfile>, ApiError> {
+        let (origin, token, channel_id) = self.valid_auth().await?;
+
+        // 1. Primary: OAuth userinfo endpoint (returns full profile + avatar offline or live).
+        let userinfo_url = format!("{origin}/api/oauth/userinfo");
+        if let Ok(resp) = self
+            .http
+            .get(&userinfo_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(dto) = resp.json::<OAuthUserInfoDto>().await
+        {
+            let login = dto.login.trim().to_owned();
+            let display_name = if dto.display_name.trim().is_empty() {
+                login.clone()
+            } else {
+                dto.display_name.trim().to_owned()
+            };
+            if !display_name.is_empty() || !login.is_empty() {
+                let mut profile = CachedUserProfile {
+                    id: dto.id,
+                    channel_id: dto.channel_id.or(channel_id),
+                    platform: if dto.platform.trim().is_empty() {
+                        "twitch".to_owned()
+                    } else {
+                        dto.platform
+                    },
+                    login,
+                    display_name,
+                    avatar: dto.avatar.filter(|s| !s.trim().is_empty()),
+                    is_live: false,
+                };
+                if let Ok(stream) = self
+                    .authed_request::<(), DataEnvelope<CurrentStreamDto>>(
+                        Method::GET,
+                        "/v1/channels/streams/current",
+                        None,
+                    )
+                    .await
+                {
+                    profile.is_live = !stream.data.user_login.is_empty();
+                    if profile.channel_id.is_none() {
+                        profile.channel_id = stream.data.channel_id.parse::<Uuid>().ok();
+                    }
+                }
+                return Ok(Some(profile));
+            }
+        }
+
+        // 2. Fallback: live stream endpoint (works on existing Twir servers while streaming).
+        if let Ok(env) = self
+            .authed_request::<(), DataEnvelope<CurrentStreamDto>>(
+                Method::GET,
+                "/v1/channels/streams/current",
+                None,
+            )
+            .await
+        {
+            let s = env.data;
+            if !s.user_login.is_empty() || !s.user_name.is_empty() {
+                let display_name = if s.user_name.is_empty() {
+                    s.user_login.clone()
+                } else {
+                    s.user_name
+                };
+                return Ok(Some(CachedUserProfile {
+                    id: None,
+                    channel_id: s.channel_id.parse::<Uuid>().ok().or(channel_id),
+                    platform: if s.platform.is_empty() {
+                        "twitch".to_owned()
+                    } else {
+                        s.platform.to_lowercase()
+                    },
+                    login: s.user_login,
+                    display_name,
+                    avatar: None,
+                    is_live: true,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Downloads a remote PNG/JPEG/WebP image into a GPUI `Image` for native rendering.
+    pub async fn fetch_gpui_image(&self, url: &str) -> Option<Arc<gpui_kit::Image>> {
+        let resp = self.http.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_lowercase();
+        let bytes = resp.bytes().await.ok()?.to_vec();
+        let format = detect_image_format(&content_type, &bytes)?;
+        Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
+    }
+}
+
+fn detect_image_format(content_type: &str, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) || content_type.contains("png") {
+        Some(gpui_kit::ImageFormat::Png)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || content_type.contains("jpeg")
+        || content_type.contains("jpg")
+    {
+        Some(gpui_kit::ImageFormat::Jpeg)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+        || content_type.contains("webp")
+    {
+        Some(gpui_kit::ImageFormat::Webp)
+    } else {
+        None
     }
 }

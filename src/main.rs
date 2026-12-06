@@ -10,7 +10,6 @@ mod updater;
 
 use std::sync::Arc;
 
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use tracing_subscriber::EnvFilter;
 
@@ -50,12 +49,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            ui::theme::apply_beta_theme(cx);
 
-            let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
+            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(860.), px(580.))),
+                window_min_size: Some(size(px(900.), px(600.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Twir Desktop".into()),
                     ..Default::default()

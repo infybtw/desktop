@@ -1,14 +1,14 @@
-//! Root GPUI application state, background sync engine, and navigation shell.
+//! Root GPUI application state, background sync engine, and Twir Beta navigation shell.
 
 mod auth_view;
 mod discord_view;
 mod player_view;
 mod sr_settings_view;
+pub mod theme;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -16,7 +16,7 @@ use gpui_kit::*;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::config::{AppConfig, AppStore, PresenceSource, StoredTokens};
+use crate::config::{AppConfig, AppStore, CachedUserProfile, PresenceSource, StoredTokens};
 use crate::discord_rpc::{DiscordRpcService, DiscordRpcStatus, PresenceTrack};
 use crate::oauth;
 use crate::player::{
@@ -33,10 +33,15 @@ const POSITION_SYNC_EVERY_TICKS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
-    Player,
-    SongRequestSettings,
+    SongRequests,
     DiscordRpc,
     AppSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SongRequestsSubTab {
+    Playback,
+    Settings,
 }
 
 /// Messages pushed from background Tokio tasks into the GPUI view.
@@ -45,6 +50,15 @@ enum BgEvent {
     SignedIn(StoredTokens),
     SignInFailed(String),
     SignedOut,
+    ProfileLoaded(Option<CachedUserProfile>),
+    AvatarLoaded {
+        url: String,
+        image: Arc<Image>,
+    },
+    TrackThumbLoaded {
+        video_id: String,
+        image: Arc<Image>,
+    },
     SyncSnapshot {
         queue: Vec<QueueItem>,
         current: Option<PlaybackState>,
@@ -72,10 +86,19 @@ pub struct TwirDesktopApp {
     bg_tx: mpsc::UnboundedSender<BgEvent>,
 
     pub(crate) active_tab: NavTab,
+    pub(crate) sr_sub_tab: SongRequestsSubTab,
     pub(crate) signed_in: bool,
     pub(crate) auth_busy: bool,
     pub(crate) auth_show_advanced: bool,
     pub(crate) auth_error: Option<String>,
+
+    pub(crate) profile: Option<CachedUserProfile>,
+    pub(crate) avatar_url_loaded: Option<String>,
+    pub(crate) avatar_image: Option<Arc<Image>>,
+    pub(crate) logo_image: Arc<Image>,
+
+    pub(crate) thumb_video_id: Option<String>,
+    pub(crate) thumb_image: Option<Arc<Image>>,
 
     pub(crate) queue: Vec<QueueItem>,
     pub(crate) remote_playback: Option<PlaybackState>,
@@ -128,6 +151,11 @@ impl TwirDesktopApp {
         let config = store.load_config();
         let tokens = store.load_tokens();
         let signed_in = tokens.is_some();
+        let cached_profile = if signed_in {
+            config.cached_profile.clone()
+        } else {
+            None
+        };
 
         let api = TwirClient::new(
             store.clone(),
@@ -147,7 +175,6 @@ impl TwirDesktopApp {
 
         let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
 
-        // Forward native audio finish/failure events to Twir REST API.
         let event_api = api.clone();
         let event_bg_tx = bg_tx.clone();
         rt.spawn(async move {
@@ -183,12 +210,12 @@ impl TwirDesktopApp {
         });
         let discord_app_id_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Discord Application ID (e.g. 1234567890123456789)")
+                .placeholder("Discord Application ID")
                 .default_value(config.discord_app_id.clone())
         });
         let channel_id_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional Twir Channel UUID (for Spotify/Last.fm Now Playing)")
+                .placeholder("Optional Twir Channel UUID (auto-filled when userinfo is available)")
                 .default_value(
                     config
                         .channel_id
@@ -235,7 +262,6 @@ impl TwirDesktopApp {
             }
         });
 
-        // Drain background events & refresh live snapshots smoothly on GPUI executor.
         cx.spawn(async move |this, cx| {
             let mut sync_elapsed = Duration::from_secs(10);
             loop {
@@ -272,10 +298,13 @@ impl TwirDesktopApp {
 
         let audio_snapshot = audio.snapshot();
         let discord_status = discord.status();
-
         let auth_show_advanced = config.oauth_client_id.trim().is_empty();
+        let logo_image = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            theme::TWIR_LOGO_SVG.to_vec(),
+        ));
 
-        let app = Self {
+        let mut app = Self {
             store,
             rt,
             config,
@@ -283,11 +312,18 @@ impl TwirDesktopApp {
             audio,
             discord,
             bg_tx,
-            active_tab: NavTab::Player,
+            active_tab: NavTab::SongRequests,
+            sr_sub_tab: SongRequestsSubTab::Playback,
             signed_in,
             auth_busy: false,
             auth_show_advanced,
             auth_error: None,
+            profile: cached_profile,
+            avatar_url_loaded: None,
+            avatar_image: None,
+            logo_image,
+            thumb_video_id: None,
+            thumb_image: None,
             queue: Vec::new(),
             remote_playback: None,
             now_playing: None,
@@ -323,7 +359,11 @@ impl TwirDesktopApp {
             _subscriptions: vec![volume_sub],
         };
 
+        if let Some(url) = app.profile.as_ref().and_then(|p| p.avatar.clone()) {
+            app.request_avatar_load(url);
+        }
         if app.signed_in {
+            app.fetch_user_profile();
             app.fetch_sr_settings();
             app.trigger_background_sync();
         }
@@ -337,7 +377,7 @@ impl TwirDesktopApp {
                 self.auth_error = None;
                 self.signed_in = true;
                 self.banner_error = None;
-                self.banner_info = Some("Signed in to Twir!".to_owned());
+                self.banner_info = Some("Signed in to Twir.".to_owned());
                 if let Err(err) = self.store.save_tokens(&tokens) {
                     self.banner_error = Some(format!("Failed to save tokens: {err}"));
                 }
@@ -345,6 +385,7 @@ impl TwirDesktopApp {
                 self.rt.spawn(async move {
                     api.set_tokens(Some(tokens)).await;
                 });
+                self.fetch_user_profile();
                 self.fetch_sr_settings();
                 self.trigger_background_sync();
             }
@@ -354,12 +395,54 @@ impl TwirDesktopApp {
             }
             BgEvent::SignedOut => {
                 self.signed_in = false;
+                self.profile = None;
+                self.avatar_image = None;
+                self.avatar_url_loaded = None;
+                self.config.cached_profile = None;
+                let _ = self.store.save_config(&self.config);
                 self.queue.clear();
                 self.remote_playback = None;
                 self.sr_settings = None;
                 self.audio.stop();
                 self.discord.set_track(None);
                 self.banner_info = Some("Signed out of Twir.".to_owned());
+            }
+            BgEvent::ProfileLoaded(profile) => {
+                if let Some(prof) = profile {
+                    if let Some(cid) = prof.channel_id
+                        && self.config.channel_id.is_none()
+                    {
+                        self.config.channel_id = Some(cid);
+                        let api = self.api.clone();
+                        let origin = self.config.normalized_origin();
+                        let client_id = self.config.oauth_client_id.clone();
+                        self.rt.spawn(async move {
+                            api.update_connection(origin, client_id, Some(cid)).await;
+                        });
+                    }
+                    if let Some(avatar_url) = prof.avatar.clone()
+                        && self.avatar_url_loaded.as_deref() != Some(avatar_url.as_str())
+                    {
+                        self.request_avatar_load(avatar_url);
+                    }
+                    self.config.cached_profile = Some(prof.clone());
+                    let _ = self.store.save_config(&self.config);
+                    self.profile = Some(prof);
+                }
+            }
+            BgEvent::AvatarLoaded { url, image } => {
+                self.avatar_url_loaded = Some(url);
+                self.avatar_image = Some(image);
+            }
+            BgEvent::TrackThumbLoaded { video_id, image } => {
+                if self
+                    .remote_playback
+                    .as_ref()
+                    .is_some_and(|p| p.video_id == video_id)
+                {
+                    self.thumb_video_id = Some(video_id);
+                    self.thumb_image = Some(image);
+                }
             }
             BgEvent::SyncSnapshot {
                 queue,
@@ -375,6 +458,7 @@ impl TwirDesktopApp {
                 } else {
                     self.banner_error = None;
                 }
+                self.ensure_current_thumbnail();
                 self.reconcile_local_audio();
                 self.reconcile_discord_presence();
             }
@@ -387,7 +471,7 @@ impl TwirDesktopApp {
                 match res {
                     Ok(()) => {
                         self.banner_error = None;
-                        self.banner_info = Some("Song Requests settings saved to Twir.".to_owned());
+                        self.banner_info = Some("Song Requests settings saved.".to_owned());
                     }
                     Err(err) => {
                         self.banner_error = Some(format!("Failed to save SR settings: {err}"));
@@ -427,6 +511,55 @@ impl TwirDesktopApp {
                 self.banner_error = Some(err);
             }
         }
+    }
+
+    fn request_avatar_load(&mut self, url: String) {
+        self.avatar_url_loaded = Some(url.clone());
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if let Some(image) = api.fetch_gpui_image(&url).await {
+                let _ = tx.send(BgEvent::AvatarLoaded { url, image });
+            }
+        });
+    }
+
+    fn ensure_current_thumbnail(&mut self) {
+        let Some(video_id) = self
+            .remote_playback
+            .as_ref()
+            .map(|p| p.video_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            self.thumb_video_id = None;
+            self.thumb_image = None;
+            return;
+        };
+
+        if self.thumb_video_id.as_deref() == Some(video_id.as_str()) {
+            return;
+        }
+        self.thumb_video_id = Some(video_id.clone());
+        self.thumb_image = None;
+
+        let url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if let Some(image) = api.fetch_gpui_image(&url).await {
+                let _ = tx.send(BgEvent::TrackThumbLoaded { video_id, image });
+            }
+        });
+    }
+
+    pub(crate) fn fetch_user_profile(&self) {
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(profile) = api.fetch_user_profile().await {
+                let _ = tx.send(BgEvent::ProfileLoaded(profile));
+            }
+        });
     }
 
     pub(crate) fn trigger_background_sync(&self) {
@@ -628,7 +761,10 @@ impl TwirDesktopApp {
         } else {
             origin.trim().to_owned()
         };
-        self.config.oauth_client_id = client_id.trim().to_owned();
+        if !client_id.trim().is_empty() {
+            self.config.oauth_client_id = client_id.trim().to_owned();
+        }
+        self.config.apply_compiled_defaults();
         let _ = self.store.save_config(&self.config);
 
         let normalized_origin = self.config.normalized_origin();
@@ -680,6 +816,24 @@ impl TwirDesktopApp {
                     )));
                 }
             }
+        });
+    }
+
+    pub(crate) fn toggle_accept_requests(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(mut settings) = self.sr_settings.clone() else {
+            return;
+        };
+        settings.enabled = enabled;
+        self.sr_settings = Some(settings.clone());
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+        self.rt.spawn(async move {
+            let res = api
+                .update_song_requests_settings(&settings)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::SrSettingsSaved(res));
         });
     }
 
@@ -785,6 +939,7 @@ impl TwirDesktopApp {
         self.config.channel_id = channel_id;
         self.config.ytdlp_path = ytdlp_path.clone();
         self.config.update_feed_url = update_url;
+        self.config.apply_compiled_defaults();
 
         if let Err(err) = self.store.save_config(&self.config) {
             self.banner_error = Some(format!("Failed to save config: {err}"));
@@ -792,8 +947,10 @@ impl TwirDesktopApp {
             return;
         }
 
-        self.discord
-            .configure(self.config.discord_rpc_enabled, app_id);
+        self.discord.configure(
+            self.config.discord_rpc_enabled,
+            self.config.discord_app_id.clone(),
+        );
         self.audio.set_ytdlp_override(ytdlp_path);
 
         let api = self.api.clone();
@@ -955,95 +1112,136 @@ impl TwirDesktopApp {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.sidebar;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-
-        let nav_button = |id: &'static str, label: &'static str, tab: NavTab| {
+        let profile_card = self.render_profile_card(cx);
+        let nav_item = |id: &'static str, label: &'static str, tab: NavTab| {
             let active = self.active_tab == tab;
-            let btn = Button::new(id).label(label).w_full().on_click(cx.listener(
-                move |this, _, _, cx| {
+            div()
+                .id(id)
+                .w_full()
+                .h(px(34.))
+                .px_2p5()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .bg(if active {
+                    theme::bg_muted()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| s.bg(theme::bg_accent_hover()))
+                .text_sm()
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_tab = tab;
-                    if tab == NavTab::SongRequestSettings && this.signed_in {
+                    if tab == NavTab::SongRequests && this.signed_in && this.sr_settings.is_none() {
                         this.fetch_sr_settings();
                     }
                     cx.notify();
-                },
-            ));
-            if active { btn.primary() } else { btn.ghost() }
+                }))
+                .child(label)
         };
 
         let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
         let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
 
         div()
-            .w(px(224.))
+            .w(px(244.))
             .h_full()
             .flex()
             .flex_col()
             .justify_between()
-            .bg(bg)
+            .bg(theme::bg_card())
             .border_r_1()
-            .border_color(border)
-            .p_4()
+            .border_color(theme::border_subtle())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
+                    .px_3()
+                    .pt_3()
+                    // Twir brand row (mirrors BetaSidebar header)
                     .child(
                         div()
+                            .h(px(36.))
+                            .px_1()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Twir Desktop"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        img(Arc::clone(&self.logo_image))
+                                            .size(px(24.))
+                                            .rounded_full(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_primary())
+                                            .child("Twir"),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme::bg_muted())
                                     .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("Native GPUI • v{APP_VERSION}")),
+                                    .text_color(theme::ink_muted())
+                                    .child("DESKTOP"),
                             ),
                     )
+                    // Beta Channel / Signed-in User Profile card
+                    .child(profile_card)
+                    // Navigation section
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(nav_button("nav-player", "Song Requests", NavTab::Player))
-                            .child(nav_button(
-                                "nav-sr-settings",
-                                "SR Settings",
-                                NavTab::SongRequestSettings,
-                            ))
-                            .child(nav_button("nav-discord", "Discord RPC", NavTab::DiscordRpc))
-                            .child(nav_button("nav-app", "App & Updates", NavTab::AppSettings)),
+                            .gap_0p5()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::ink_muted())
+                                    .child("Workspace"),
+                            )
+                            .child(nav_item("nav-sr", "Song Requests", NavTab::SongRequests))
+                            .child(nav_item("nav-discord", "Discord RPC", NavTab::DiscordRpc))
+                            .child(nav_item("nav-app", "App & Updates", NavTab::AppSettings)),
                     ),
             )
+            // Beta Sidebar Footer
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .pt_3()
+                    .px_3()
+                    .py_3()
                     .border_t_1()
-                    .border_color(border)
-                    .child(status_pill(
-                        "Twir OAuth",
-                        if self.signed_in {
-                            "Signed in"
-                        } else {
-                            "Signed out"
-                        },
-                        self.signed_in,
-                        muted,
-                    ))
-                    .child(status_pill(
+                    .border_color(theme::border_subtle())
+                    .child(sidebar_status_row(
                         "Discord IPC",
                         if discord_ok {
                             "Connected"
@@ -1053,30 +1251,224 @@ impl TwirDesktopApp {
                             "Off"
                         },
                         discord_ok,
-                        muted,
                     ))
-                    .child(status_pill(
-                        "yt-dlp",
-                        if ytdlp_ok { "Ready" } else { "Missing" },
+                    .child(sidebar_status_row(
+                        "Audio engine",
+                        if ytdlp_ok { "yt-dlp ready" } else { "Missing" },
                         ytdlp_ok,
-                        muted,
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .child(format!("v{APP_VERSION}"))
+                            .child("GPUI Native"),
+                    ),
             )
     }
 
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let theme = cx.theme();
+    fn render_profile_card(&self, cx: &mut Context<Self>) -> Div {
+        if !self.signed_in {
+            return div()
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .rounded_md()
+                .bg(theme::bg_muted())
+                .border_1()
+                .border_color(theme::border_control())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_primary())
+                                .child("Not signed in"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::ink_muted())
+                                .child("Connect Twir OAuth"),
+                        ),
+                );
+        }
+
+        let display_name = self
+            .profile
+            .as_ref()
+            .map(|p| p.display_name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.config.channel_label.clone())
+            .unwrap_or_else(|| "Twir Account".to_owned());
+
+        let subtitle = match &self.profile {
+            Some(p) if !p.login.is_empty() => format!("@{} · {}", p.login, p.platform),
+            Some(p) => p.platform.clone(),
+            None => "OAuth session active".to_owned(),
+        };
+
+        let is_live = self.profile.as_ref().is_some_and(|p| p.is_live);
+        let initial = display_name
+            .chars()
+            .next()
+            .unwrap_or('T')
+            .to_uppercase()
+            .to_string();
+
+        let avatar_el: AnyElement = if let Some(image) = &self.avatar_image {
+            img(Arc::clone(image))
+                .size(px(32.))
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .size(px(32.))
+                .rounded_full()
+                .bg(theme::primary())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::ink_primary())
+                .child(initial)
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .px_2p5()
+            .py_2()
+            .rounded_md()
+            .bg(theme::bg_muted())
+            .border_1()
+            .border_color(theme::border_popover())
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .relative()
+                    .size(px(32.))
+                    .child(avatar_el)
+                    .children(is_live.then(|| {
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .size(px(9.))
+                            .rounded_full()
+                            .bg(theme::status_live())
+                            .border_1()
+                            .border_color(theme::bg_muted())
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink_primary())
+                            .truncate()
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                Button::new("sidebar-profile-refresh")
+                    .ghost()
+                    .label("↻")
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.fetch_user_profile();
+                    })),
+            )
+    }
+
+    pub(crate) fn render_beta_page_header(
+        &self,
+        title: &'static str,
+        subtitle: &'static str,
+        tabs: Option<Div>,
+        right_action: Option<AnyElement>,
+    ) -> Div {
+        div()
+            .w_full()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_canvas())
+            .px_6()
+            .pt_4()
+            .pb(if tabs.is_some() { px(0.) } else { px(16.) })
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_primary())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(subtitle),
+                            ),
+                    )
+                    .children(right_action),
+            )
+            .children(tabs)
+    }
+
+    fn render_banner(&self) -> Option<Div> {
         if let Some(err) = &self.banner_error {
             return Some(
                 div()
                     .w_full()
-                    .px_4()
+                    .px_3p5()
                     .py_2()
                     .rounded_md()
-                    .bg(theme.danger.opacity(0.18))
+                    .bg(theme::status_danger_bg())
                     .border_1()
-                    .border_color(theme.danger)
-                    .text_sm()
+                    .border_color(theme::status_danger())
+                    .text_xs()
+                    .text_color(theme::status_danger_text())
                     .child(err.clone()),
             );
         }
@@ -1084,13 +1476,14 @@ impl TwirDesktopApp {
             return Some(
                 div()
                     .w_full()
-                    .px_4()
+                    .px_3p5()
                     .py_2()
                     .rounded_md()
-                    .bg(theme.primary.opacity(0.16))
+                    .bg(theme::status_accent_bg())
                     .border_1()
-                    .border_color(theme.primary)
-                    .text_sm()
+                    .border_color(theme::primary())
+                    .text_xs()
+                    .text_color(theme::status_accent_text())
                     .child(info.clone()),
             );
         }
@@ -1098,8 +1491,12 @@ impl TwirDesktopApp {
     }
 }
 
-fn status_pill(name: &str, value: &str, ok: bool, muted: Hsla) -> Div {
-    let dot_color = if ok { rgb(0x22c55e) } else { rgb(0xf59e0b) };
+fn sidebar_status_row(name: &str, value: &str, ok: bool) -> Div {
+    let dot_color = if ok {
+        theme::status_success()
+    } else {
+        theme::status_warning()
+    };
     div()
         .flex()
         .items_center()
@@ -1110,46 +1507,42 @@ fn status_pill(name: &str, value: &str, ok: bool, muted: Hsla) -> Div {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().size(px(8.)).rounded_full().bg(dot_color))
-                .child(div().text_color(muted).child(name.to_owned())),
+                .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                .child(div().text_color(theme::ink_muted()).child(name.to_owned())),
         )
-        .child(div().child(value.to_owned()))
+        .child(
+            div()
+                .text_color(theme::ink_secondary())
+                .child(value.to_owned()),
+        )
 }
 
 impl Render for TwirDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_sr_inputs_if_dirty(window, cx);
 
-        let theme = cx.theme();
-        let bg = theme.background;
-        let fg = theme.foreground;
-
-        if !self.signed_in
-            && self.active_tab != NavTab::DiscordRpc
-            && self.active_tab != NavTab::AppSettings
-        {
+        if !self.signed_in && self.active_tab == NavTab::SongRequests {
             return div()
                 .size_full()
                 .flex()
-                .bg(bg)
-                .text_color(fg)
+                .bg(theme::bg_canvas())
+                .text_color(theme::ink_primary())
                 .child(self.render_sidebar(cx))
                 .child(
                     div()
                         .flex_1()
                         .h_full()
-                        .p_6()
                         .flex()
                         .flex_col()
+                        .p_6()
                         .gap_4()
-                        .children(self.render_banner(cx))
+                        .children(self.render_banner())
                         .child(self.render_auth_view(cx)),
                 );
         }
 
-        let content: AnyElement = match self.active_tab {
-            NavTab::Player => self.render_player_view(cx).into_any_element(),
-            NavTab::SongRequestSettings => self.render_sr_settings_view(cx).into_any_element(),
+        let page: AnyElement = match self.active_tab {
+            NavTab::SongRequests => self.render_song_requests_page(cx).into_any_element(),
             NavTab::DiscordRpc => self.render_discord_view(cx).into_any_element(),
             NavTab::AppSettings => self.render_app_settings_view(cx).into_any_element(),
         };
@@ -1157,8 +1550,8 @@ impl Render for TwirDesktopApp {
         div()
             .size_full()
             .flex()
-            .bg(bg)
-            .text_color(fg)
+            .bg(theme::bg_canvas())
+            .text_color(theme::ink_primary())
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1166,11 +1559,8 @@ impl Render for TwirDesktopApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .p_6()
                     .overflow_hidden()
-                    .children(self.render_banner(cx))
-                    .child(content),
+                    .child(page),
             )
     }
 }

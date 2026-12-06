@@ -67,6 +67,19 @@ impl PresenceSource {
     }
 }
 
+/// Cached profile metadata for the signed-in Twir user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedUserProfile {
+    pub id: Option<String>,
+    pub channel_id: Option<Uuid>,
+    pub platform: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub is_live: bool,
+}
+
 /// User-editable application configuration persisted in the OS config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +92,8 @@ pub struct AppConfig {
     pub channel_id: Option<Uuid>,
     /// Optional channel display label (e.g. resolved Twitch login).
     pub channel_label: Option<String>,
+    /// Last fetched profile of the signed-in user (shown immediately on launch).
+    pub cached_profile: Option<CachedUserProfile>,
     /// Whether this desktop app outputs Song Requests YouTube audio locally.
     pub local_audio_enabled: bool,
     /// Local volume multiplier (0..=100), kept in sync with Twir SR volume.
@@ -104,6 +119,7 @@ impl Default for AppConfig {
                 .unwrap_or_default(),
             channel_id: None,
             channel_label: None,
+            cached_profile: None,
             local_audio_enabled: true,
             volume: 50,
             ytdlp_path: String::new(),

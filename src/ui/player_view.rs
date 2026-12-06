@@ -1,6 +1,7 @@
-//! Song Requests native player and live queue view.
+//! Twir Beta Song Requests page (underline tabs + 2-column Player & Queue split).
 
-use gpui_kit::component::ActiveTheme as _;
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
@@ -9,203 +10,491 @@ use gpui_kit::*;
 use crate::player::PlaybackStatus;
 use crate::twir_api::QueueItem;
 
-use super::TwirDesktopApp;
+use super::{SongRequestsSubTab, TwirDesktopApp, theme};
 
 impl TwirDesktopApp {
-    pub(crate) fn render_player_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-
-        let current_title = self
-            .remote_playback
-            .as_ref()
-            .map(|p| p.title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Nothing playing".to_owned());
-
-        let is_playing = self.remote_playback.as_ref().is_some_and(|p| p.is_playing);
-        let current_video_id = self
-            .remote_playback
-            .as_ref()
-            .map(|p| p.video_id.clone())
-            .or_else(|| self.queue.first().map(|q| q.id.clone()));
-
-        let audio_state_text = match &self.audio_snapshot.status {
-            PlaybackStatus::Idle => "Audio idle".to_owned(),
-            PlaybackStatus::Loading(_) => "Resolving YouTube audio stream...".to_owned(),
-            PlaybackStatus::Playing => format!(
-                "Playing natively • {}",
-                format_secs(self.audio_snapshot.position_secs as i64)
-            ),
-            PlaybackStatus::Paused => format!(
-                "Paused • {}",
-                format_secs(self.audio_snapshot.position_secs as i64)
-            ),
-            PlaybackStatus::Error(err) => format!("Audio error: {err}"),
+    pub(crate) fn render_song_requests_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_btn = |id: &'static str, label: &'static str, tab: SongRequestsSubTab| {
+            let active = self.sr_sub_tab == tab;
+            div()
+                .id(id)
+                .pb_2p5()
+                .px_1()
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(if active {
+                    theme::primary()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_sm()
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_muted()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sr_sub_tab = tab;
+                    if tab == SongRequestsSubTab::Settings {
+                        this.fetch_sr_settings();
+                    }
+                    cx.notify();
+                }))
+                .child(label)
         };
 
-        let play_pause_video = current_video_id.clone();
+        let tabs_bar = div()
+            .flex()
+            .items_center()
+            .gap_5()
+            .child(tab_btn(
+                "sr-tab-playback",
+                "Playback",
+                SongRequestsSubTab::Playback,
+            ))
+            .child(tab_btn(
+                "sr-tab-settings",
+                "Settings",
+                SongRequestsSubTab::Settings,
+            ));
+
+        let header = self.render_beta_page_header(
+            "Song Requests",
+            "Requests play on the selected platform — native desktop YouTube player or your connected Spotify device.",
+            Some(tabs_bar),
+            None,
+        );
+
+        let body: AnyElement = match self.sr_sub_tab {
+            SongRequestsSubTab::Playback => self.render_playback_split(cx).into_any_element(),
+            SongRequestsSubTab::Settings => self.render_sr_settings_view(cx),
+        };
 
         div()
             .flex_1()
+            .h_full()
             .flex()
             .flex_col()
-            .gap_4()
             .overflow_hidden()
+            .child(header)
             .child(
-                // Now Playing + Controls card
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("NOW PLAYING • SONG REQUESTS"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(current_title),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(muted).child(audio_state_text),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("toggle-local-audio")
-                                    .label("Play audio in desktop app")
-                                    .checked(self.config.local_audio_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.toggle_local_audio(*checked, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("sr-play-pause")
-                                            .primary()
-                                            .label(if is_playing { "Pause" } else { "Play" })
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                if is_playing {
-                                                    this.pause_playback();
-                                                } else if let Some(vid) = play_pause_video.clone() {
-                                                    this.play_video(vid);
-                                                }
-                                            })),
-                                    )
-                                    .child(Button::new("sr-skip").label("Skip").on_click(
-                                        cx.listener(|this, _, _, _| {
-                                            this.skip_track();
-                                        }),
-                                    ))
-                                    .child(
-                                        Button::new("sr-refresh")
-                                            .ghost()
-                                            .label("Refresh")
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.trigger_background_sync();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(240.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("Vol {}%", self.config.volume)),
-                                    )
-                                    .child(div().flex_1().child(Slider::new(&self.volume_slider))),
-                            ),
-                    ),
-            )
-            .child(
-                // Queue Header + List
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .gap_4()
+                    .px_6()
+                    .py_5()
                     .overflow_hidden()
+                    .children(self.render_banner())
+                    .child(body),
+            )
+    }
+
+    fn render_playback_split(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .flex()
+            .gap_4()
+            .overflow_hidden()
+            .child(self.render_player_card(cx))
+            .child(self.render_queue_card(cx))
+    }
+
+    fn render_player_card(&self, cx: &mut Context<Self>) -> Div {
+        let current = self.remote_playback.as_ref();
+        let current_queue_item =
+            current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
+
+        let current_title = current
+            .map(|p| p.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Nothing playing".to_owned());
+
+        let is_playing = current.is_some_and(|p| p.is_playing);
+        let play_pause_video = current
+            .map(|p| p.video_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.queue.first().map(|q| q.id.clone()));
+
+        let subtitle = if let Some(item) = current_queue_item {
+            let requester = if item.ordered_by_display_name.is_empty() {
+                &item.ordered_by_name
+            } else {
+                &item.ordered_by_display_name
+            };
+            format!("Requested by {requester} · youtu.be/{}", item.id)
+        } else if let Some(p) = current.filter(|p| !p.video_id.is_empty()) {
+            format!("youtu.be/{}", p.video_id)
+        } else {
+            "Add a song via chat to start playback.".to_owned()
+        };
+
+        let duration_secs = current_queue_item.map(|q| q.duration_seconds).unwrap_or(0);
+        let position_secs = if self.audio_snapshot.status == PlaybackStatus::Playing
+            || self.audio_snapshot.status == PlaybackStatus::Paused
+        {
+            self.audio_snapshot.position_secs
+        } else {
+            current.map(|p| p.position).unwrap_or(0.0)
+        };
+        let progress_ratio = if duration_secs > 0 {
+            (position_secs / duration_secs as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let (badge_label, badge_bg, badge_fg) = match &self.audio_snapshot.status {
+            PlaybackStatus::Playing => (
+                "Playing",
+                theme::status_success_bg(),
+                theme::status_success_text(),
+            ),
+            PlaybackStatus::Loading(_) => (
+                "Loading...",
+                theme::status_accent_bg(),
+                theme::status_accent_text(),
+            ),
+            PlaybackStatus::Paused => (
+                "Paused",
+                theme::status_warning_bg(),
+                theme::status_warning_text(),
+            ),
+            PlaybackStatus::Error(_) => (
+                "Audio error",
+                theme::status_danger_bg(),
+                theme::status_danger_text(),
+            ),
+            PlaybackStatus::Idle => ("Idle", theme::bg_muted(), theme::ink_muted()),
+        };
+
+        div()
+            .w(px(368.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_subtle())
+            // Card header
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child("Player"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(badge_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_fg)
+                            .child(badge_label),
+                    ),
+            )
+            // Card body
+            .child(
+                div()
+                    .flex_1()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    // Cover preview
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(184.))
+                            .rounded_md()
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(thumb) = &self.thumb_image {
+                                img(Arc::clone(thumb))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child("No active track")
+                                    .into_any_element()
+                            }),
+                    )
+                    // Track info inner surface (matches beta-sr-player-card)
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded_md()
+                            .bg(theme::bg_canvas())
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_primary())
+                                    .truncate()
+                                    .child(current_title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    )
+                    // Transport + progress bar
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(theme::bg_muted())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(progress_ratio))
+                                            .bg(theme::primary()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("sr-play-pause")
+                                                    .primary()
+                                                    .label(if is_playing {
+                                                        "Pause"
+                                                    } else {
+                                                        "Play"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        if is_playing {
+                                                            this.pause_playback();
+                                                        } else if let Some(vid) =
+                                                            play_pause_video.clone()
+                                                        {
+                                                            this.play_video(vid);
+                                                        }
+                                                    })),
+                                            )
+                                            .child(Button::new("sr-skip").label("Skip").on_click(
+                                                cx.listener(|this, _, _, _| {
+                                                    this.skip_track();
+                                                }),
+                                            )),
+                                    )
+                                    .child(div().text_xs().text_color(theme::ink_muted()).child(
+                                        if duration_secs > 0 {
+                                            format!(
+                                                "{} / {}",
+                                                format_secs(position_secs as i64),
+                                                format_secs(duration_secs)
+                                            )
+                                        } else {
+                                            format_secs(position_secs as i64)
+                                        },
+                                    )),
+                            ),
+                    )
+                    // Volume control (matches beta-sr-player-card)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_muted())
+                                            .child("Volume"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::ink_primary())
+                                            .child(format!("{}%", self.config.volume)),
+                                    ),
+                            )
+                            .child(Slider::new(&self.volume_slider)),
+                    ),
+            )
+            // Card footer: local audio output toggle
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .child("Desktop audio output"),
+                    )
+                    .child(
+                        Switch::new("toggle-local-audio")
+                            .checked(self.config.local_audio_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_local_audio(*checked, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_queue_card(&self, cx: &mut Context<Self>) -> Div {
+        let total_secs: i64 = self.queue.iter().map(|q| q.duration_seconds.max(0)).sum();
+        let accept_requests = self.sr_settings.as_ref().is_some_and(|s| s.enabled);
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .overflow_hidden()
+            // Queue header (matches beta-sr-queue-card)
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Queue ({})", self.queue.len())),
+                                    .text_color(theme::ink_primary())
+                                    .child("Queue"),
                             )
                             .child(
-                                Button::new("sr-clear-queue")
-                                    .danger()
-                                    .label("Clear Queue")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.clear_queue();
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(format!(
+                                        "{} tracks · {}",
+                                        self.queue.len(),
+                                        format_secs(total_secs)
+                                    )),
                             ),
                     )
-                    .child(self.render_queue_list(cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Switch::new("queue-accept-requests")
+                                    .label("Accept requests")
+                                    .checked(accept_requests)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.toggle_accept_requests(*checked, cx);
+                                    })),
+                            )
+                            .child(Button::new("sr-refresh").ghost().label("Refresh").on_click(
+                                cx.listener(|this, _, _, _| {
+                                    this.trigger_background_sync();
+                                }),
+                            ))
+                            .child(Button::new("sr-clear-queue").label("Clear").on_click(
+                                cx.listener(|this, _, _, _| {
+                                    this.clear_queue();
+                                }),
+                            )),
+                    ),
             )
+            .child(self.render_queue_list(cx))
     }
 
     fn render_queue_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
         let active_vid = self.remote_playback.as_ref().map(|p| p.video_id.as_str());
 
         if self.queue.is_empty() {
             return div()
                 .flex_1()
+                .p_6()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(muted)
-                .child("Song request queue is empty. Viewers can request songs in chat!")
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_primary())
+                        .child("Queue is empty"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .child("Songs requested in chat will appear here."),
+                )
                 .into_any_element();
         }
 
@@ -214,12 +503,11 @@ impl TwirDesktopApp {
             .flex_1()
             .flex()
             .flex_col()
-            .gap_2()
             .overflow_y_scroll();
 
         for (idx, item) in self.queue.iter().enumerate() {
             let is_current = active_vid == Some(item.id.as_str());
-            list = list.child(self.render_queue_row(idx, item, is_current, border, muted, cx));
+            list = list.child(self.render_queue_row(idx, item, is_current, cx));
         }
         list.into_any_element()
     }
@@ -229,8 +517,6 @@ impl TwirDesktopApp {
         idx: usize,
         item: &QueueItem,
         is_current: bool,
-        border: Hsla,
-        muted: Hsla,
         cx: &mut Context<Self>,
     ) -> Div {
         let play_id = item.id.clone();
@@ -241,50 +527,68 @@ impl TwirDesktopApp {
             &item.ordered_by_display_name
         };
 
-        let row_border = if is_current {
-            cx.theme().primary
-        } else {
-            border
-        };
-
         div()
             .w_full()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(if is_current {
+                theme::bg_muted()
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| s.bg(theme::bg_accent_hover()))
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(row_border)
+            .child(
+                div()
+                    .w(px(22.))
+                    .text_xs()
+                    .text_color(if is_current {
+                        theme::primary()
+                    } else {
+                        theme::ink_muted()
+                    })
+                    .child(format!("{}", idx + 1)),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .overflow_hidden()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(if is_current {
-                                FontWeight::BOLD
+                                FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .child(format!("{}. {}", idx + 1, item.title)),
+                            .text_color(theme::ink_primary())
+                            .truncate()
+                            .child(item.title.clone()),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "Requested by {requester} • {}",
-                        format_secs(item.duration_seconds)
-                    ))),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .truncate()
+                            .child(format!(
+                                "{requester} · {}",
+                                format_secs(item.duration_seconds)
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         Button::new(("play-row", idx))
                             .ghost()
