@@ -172,8 +172,14 @@ impl TwirDesktopApp {
 
     pub(crate) fn render_app_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ytdlp_label = match &self.audio_snapshot.ytdlp_path {
-            Some(path) => format!("Detected: {}", path.display()),
-            None => "Not found — install system yt-dlp or click Install yt-dlp below".to_owned(),
+            Some(path) => format!("yt-dlp: {}", path.display()),
+            None => "yt-dlp: not found — click Install below".to_owned(),
+        };
+        let ffmpeg_label = match &self.audio_snapshot.ffmpeg_path {
+            Some(path) => format!("ffmpeg: {}", path.display()),
+            None => {
+                "ffmpeg: not found (bundled automatically in Velopack release builds)".to_owned()
+            }
         };
 
         let update_available = matches!(self.update_status, UpdateStatus::Available { .. });
@@ -256,33 +262,46 @@ impl TwirDesktopApp {
                         ),
                     )
                     .child(
-                        beta_section("Native YouTube Audio Engine (yt-dlp + Rodio)").child(
-                            div()
-                                .p_4()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::ink_muted())
-                                        .child(ytdlp_label),
-                                )
-                                .child(Input::new(&self.ytdlp_path_input))
-                                .child(
-                                    div().flex().items_center().gap_2().child(
-                                        Button::new("install-ytdlp-btn")
-                                            .label(if self.ytdlp_installing {
-                                                "Downloading yt-dlp..."
-                                            } else {
-                                                "Install / Update Managed yt-dlp"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.install_managed_ytdlp(cx);
-                                            })),
+                        beta_section("Native YouTube Media Engine (yt-dlp + ffmpeg + Rodio)")
+                            .child(
+                                div()
+                                    .p_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::ink_muted())
+                                                    .child(ytdlp_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::ink_muted())
+                                                    .child(ffmpeg_label),
+                                            ),
+                                    )
+                                    .child(Input::new(&self.ytdlp_path_input))
+                                    .child(
+                                        div().flex().items_center().gap_2().child(
+                                            Button::new("install-ytdlp-btn")
+                                                .label(if self.ytdlp_installing {
+                                                    "Downloading yt-dlp..."
+                                                } else {
+                                                    "Install / Update Managed yt-dlp"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.install_managed_ytdlp(cx);
+                                                })),
+                                        ),
                                     ),
-                                ),
-                        ),
+                            ),
                     )
                     .child(
                         beta_section("Velopack Auto-Updates (S3 / HTTP Feed)").child(

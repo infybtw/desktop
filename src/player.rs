@@ -664,6 +664,7 @@ async fn run_ffmpeg_av_pipeline(
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        attach_bundled_deno_arg(&mut yt_cmd);
         hide_windows_console(&mut yt_cmd);
 
         let mut yt_child = yt_cmd.spawn().context("spawn yt-dlp")?;
@@ -1195,11 +1196,14 @@ async fn prefetch_to_cache(ytdlp_path: &Path, cache_dir: &Path, video_id: &str) 
         "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
         "-o",
     ])
-    .arg(&tmp)
-    .arg(&youtube_url)
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    .arg(&tmp);
+    if let Some(deno) = locate_bundled_deno() {
+        cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+    }
+    cmd.arg(&youtube_url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1272,11 +1276,27 @@ fn locate_binary(base_name: &str, bin_dir: &Path) -> Option<PathBuf> {
         base_name.to_owned()
     };
 
+    // 1. Bundled sidecar next to the executable (Velopack package layout).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let bundled = exe_dir.join(&binary_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+        let bundled_sub = exe_dir.join("bin").join(&binary_name);
+        if bundled_sub.is_file() {
+            return Some(bundled_sub);
+        }
+    }
+
+    // 2. Managed per-user bin directory.
     let managed = bin_dir.join(&binary_name);
     if managed.is_file() {
         return Some(managed);
     }
 
+    // 3. System PATH.
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(&binary_name);
@@ -1285,6 +1305,28 @@ fn locate_binary(base_name: &str, bin_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn locate_bundled_deno() -> Option<PathBuf> {
+    let binary_name = if cfg!(target_os = "windows") {
+        "deno.exe"
+    } else {
+        "deno"
+    };
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    [
+        exe_dir.join(binary_name),
+        exe_dir.join("bin").join(binary_name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+fn attach_bundled_deno_arg(cmd: &mut std::process::Command) {
+    if let Some(deno) = locate_bundled_deno() {
+        cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+    }
 }
 
 /// Downloads the official standalone `yt-dlp` release binary into `bin_dir`.
