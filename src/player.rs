@@ -1,20 +1,47 @@
-//! Native cross-platform YouTube audio player without WebView.
+//! Native cross-platform YouTube audio + video player without WebView.
 //!
-//! Resolves direct audio stream URLs via `yt-dlp` (system PATH or locally managed binary)
-//! and streams/decodes them natively with `stream-download` + `rodio` (Symphonia).
+//! - Uses a non-blocking [`BufferedPcmSource`] so the real-time audio callback never stalls
+//!   on network/disk I/O (eliminating ALSA/PipeWire/WASAPI buffer underruns) and closes the
+//!   audio output sink cleanly while idle.
+//! - When `ffmpeg` is available and video is enabled, streams `yt-dlp` into `ffmpeg` to decode
+//!   48 kHz stereo PCM audio + 480×270 24fps BGRA GPU frames synced to the audio sample clock.
+//! - Falls back gracefully to audio-only `yt-dlp` + Symphonia decoding when `ffmpeg` is absent.
 
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use rodio::cpal::traits::{DeviceTrait as _, HostTrait as _};
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+use smallvec::SmallVec;
 use stream_download::process::{ProcessStream, ProcessStreamParams, YtDlpCommand};
 use stream_download::storage::temp::TempStorageProvider;
 use stream_download::{Settings as StreamSettings, StreamDownload};
+use tokio::io::AsyncReadExt as _;
+use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u16 = 2;
+/// Stereo f32 samples per buffered chunk (2048 stereo frames ≈ 42.6 ms).
+const PCM_CHUNK_SAMPLES: usize = 4_096;
+/// Pre-decoded PCM chunks buffered ahead of the audio callback (~2.7 seconds).
+const PCM_QUEUE_CAPACITY: usize = 64;
+const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(120);
+
+pub const VIDEO_WIDTH: u32 = 480;
+pub const VIDEO_HEIGHT: u32 = 270;
+const VIDEO_FPS: f64 = 24.0;
+const VIDEO_FRAME_BYTES: usize = (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 4;
+const MAX_CACHED_TRACKS: usize = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -32,6 +59,7 @@ pub struct PlayerSnapshot {
     pub position_secs: f64,
     pub volume: u8,
     pub ytdlp_path: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
 }
 
 impl Default for PlayerSnapshot {
@@ -42,29 +70,146 @@ impl Default for PlayerSnapshot {
             position_secs: 0.0,
             volume: 50,
             ytdlp_path: None,
+            ffmpeg_path: None,
         }
     }
 }
 
-/// Asynchronous events emitted by the native audio engine.
+/// Asynchronous events emitted by the native media engine.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     TrackFinished { video_id: String },
     TrackFailed { video_id: String, reason: String },
 }
 
+/// Shared sample-accurate audio clock used to pace video frames in lockstep with audio.
+struct PlaybackClock {
+    base_ms: AtomicU64,
+    played_frames: AtomicU64,
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl PlaybackClock {
+    fn new(start_position_secs: f64) -> Self {
+        Self {
+            base_ms: AtomicU64::new((start_position_secs.max(0.0) * 1000.0) as u64),
+            played_frames: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn position_secs(&self) -> f64 {
+        let base = self.base_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let played =
+            self.played_frames.load(Ordering::Relaxed) as f64 / f64::from(AUDIO_SAMPLE_RATE);
+        base + played
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// Non-blocking PCM `Source` fed by a background decoder thread.
+///
+/// Never blocks inside the real-time OS audio callback: outputs silence while buffering
+/// and ends cleanly once the producer closes the channel.
+struct BufferedPcmSource {
+    rx: std_mpsc::Receiver<Vec<f32>>,
+    current: Vec<f32>,
+    index: usize,
+    sample_rate: u32,
+    channels: u16,
+    clock: Arc<PlaybackClock>,
+    frame_sample_counter: u16,
+}
+
+impl BufferedPcmSource {
+    fn new(
+        rx: std_mpsc::Receiver<Vec<f32>>,
+        sample_rate: u32,
+        channels: u16,
+        clock: Arc<PlaybackClock>,
+    ) -> Self {
+        Self {
+            rx,
+            current: Vec::new(),
+            index: 0,
+            sample_rate,
+            channels,
+            clock,
+            frame_sample_counter: 0,
+        }
+    }
+}
+
+impl Iterator for BufferedPcmSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.clock.is_cancelled() {
+            return None;
+        }
+        if self.index >= self.current.len() {
+            match self.rx.try_recv() {
+                Ok(chunk) if !chunk.is_empty() => {
+                    self.current = chunk;
+                    self.index = 0;
+                }
+                Ok(_) => return Some(0.0),
+                Err(std_mpsc::TryRecvError::Empty) => return Some(0.0),
+                Err(std_mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let sample = self.current[self.index];
+        self.index += 1;
+        self.frame_sample_counter += 1;
+        if self.frame_sample_counter >= self.channels {
+            self.frame_sample_counter = 0;
+            self.clock.played_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(sample)
+    }
+}
+
+impl Source for BufferedPcmSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(self.channels).unwrap_or(NonZero::<u16>::MIN)
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.sample_rate).unwrap_or(NonZero::<u32>::MIN)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 enum AudioThreadCmd {
-    PlayStream {
+    StartBuffered {
         video_id: String,
-        stream: StreamDownload<TempStorageProvider>,
-        start_position: Duration,
+        rx: std_mpsc::Receiver<Vec<f32>>,
+        sample_rate: u32,
+        channels: u16,
+        clock: Arc<PlaybackClock>,
         volume: f32,
     },
     Pause,
     Resume,
     Stop,
     SetVolume(f32),
-    Seek(Duration),
+    SetOutputDevice(Option<String>),
 }
 
 enum ControlCmd {
@@ -72,38 +217,50 @@ enum ControlCmd {
         video_id: String,
         start_position_secs: f64,
     },
+    Prefetch {
+        video_id: String,
+    },
     Pause,
     Resume,
     Stop,
     SetVolume(u8),
     Seek(f64),
+    SetVideoEnabled(bool),
+    SetOutputDevice(Option<String>),
     SetYtdlpOverride(String),
-    RefreshYtdlp,
+    RefreshTools,
 }
 
-/// Handle to the background native YouTube audio engine.
+/// Handle to the background native YouTube audio + video engine.
 #[derive(Clone)]
 pub struct NativeAudioPlayer {
     tx: mpsc::UnboundedSender<ControlCmd>,
     snapshot_rx: watch::Receiver<PlayerSnapshot>,
+    video_frame_rx: watch::Receiver<Option<Arc<RenderImage>>>,
 }
 
 impl NativeAudioPlayer {
-    /// Spawns the audio thread and async stream loader on `rt`.
+    /// Spawns the audio thread and async media pipelines on `rt`.
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         bin_dir: PathBuf,
+        cache_dir: PathBuf,
         initial_volume: u8,
+        initial_video_enabled: bool,
+        initial_output_device: Option<String>,
         initial_ytdlp_override: String,
     ) -> (Self, mpsc::UnboundedReceiver<PlayerEvent>) {
         let initial_ytdlp = locate_ytdlp(&initial_ytdlp_override, &bin_dir);
+        let initial_ffmpeg = locate_ffmpeg(&bin_dir);
         let initial_snapshot = PlayerSnapshot {
             volume: initial_volume.min(100),
-            ytdlp_path: initial_ytdlp.clone(),
+            ytdlp_path: initial_ytdlp,
+            ffmpeg_path: initial_ffmpeg,
             ..PlayerSnapshot::default()
         };
 
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let (video_frame_tx, video_frame_rx) = watch::channel::<Option<Arc<RenderImage>>>(None);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (audio_tx, audio_rx) = std_mpsc::channel::<AudioThreadCmd>();
@@ -111,19 +268,29 @@ impl NativeAudioPlayer {
         // Dedicated OS thread for rodio's MixerDeviceSink (which is !Send on some OSes).
         let audio_snapshot_tx = snapshot_tx.clone();
         let audio_event_tx = event_tx.clone();
+        let audio_frame_tx = video_frame_tx.clone();
         let _ = std::thread::Builder::new()
             .name("twir-audio".to_owned())
             .spawn(move || {
-                run_audio_thread(audio_rx, audio_snapshot_tx, audio_event_tx);
+                run_audio_thread(
+                    audio_rx,
+                    audio_snapshot_tx,
+                    audio_event_tx,
+                    audio_frame_tx,
+                    initial_output_device,
+                );
             });
 
         rt.spawn(run_control_loop(
             ctrl_rx,
             audio_tx,
             snapshot_tx,
+            video_frame_tx,
             event_tx,
             bin_dir,
+            cache_dir,
             initial_volume.min(100),
+            initial_video_enabled,
             initial_ytdlp_override,
         ));
 
@@ -131,6 +298,7 @@ impl NativeAudioPlayer {
             Self {
                 tx: ctrl_tx,
                 snapshot_rx,
+                video_frame_rx,
             },
             event_rx,
         )
@@ -140,11 +308,20 @@ impl NativeAudioPlayer {
         self.snapshot_rx.borrow().clone()
     }
 
+    /// Returns the latest decoded GPU video frame if one arrived since the last read.
+    pub fn latest_video_frame(&self) -> Option<Arc<RenderImage>> {
+        self.video_frame_rx.borrow().clone()
+    }
+
     pub fn play(&self, video_id: String, start_position_secs: f64) {
         let _ = self.tx.send(ControlCmd::Play {
             video_id,
             start_position_secs,
         });
+    }
+
+    pub fn prefetch(&self, video_id: String) {
+        let _ = self.tx.send(ControlCmd::Prefetch { video_id });
     }
 
     pub fn pause(&self) {
@@ -167,94 +344,170 @@ impl NativeAudioPlayer {
         let _ = self.tx.send(ControlCmd::Seek(position_secs.max(0.0)));
     }
 
+    pub fn set_video_enabled(&self, enabled: bool) {
+        let _ = self.tx.send(ControlCmd::SetVideoEnabled(enabled));
+    }
+
+    pub fn set_output_device(&self, device_name: Option<String>) {
+        let _ = self.tx.send(ControlCmd::SetOutputDevice(device_name));
+    }
+
     pub fn set_ytdlp_override(&self, path: String) {
         let _ = self.tx.send(ControlCmd::SetYtdlpOverride(path));
     }
 
     pub fn refresh_ytdlp(&self) {
-        let _ = self.tx.send(ControlCmd::RefreshYtdlp);
+        let _ = self.tx.send(ControlCmd::RefreshTools);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
     mut ctrl_rx: mpsc::UnboundedReceiver<ControlCmd>,
     audio_tx: std_mpsc::Sender<AudioThreadCmd>,
     snapshot_tx: watch::Sender<PlayerSnapshot>,
+    video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
     event_tx: mpsc::UnboundedSender<PlayerEvent>,
     bin_dir: PathBuf,
+    cache_dir: PathBuf,
     mut volume: u8,
+    mut video_enabled: bool,
     mut ytdlp_override: String,
 ) {
-    let mut load_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_clock: Option<Arc<PlaybackClock>> = None;
+    let mut active_video_id: Option<String> = None;
+    let mut prefetch_in_flight: Option<(String, tokio::task::JoinHandle<()>)> = None;
+
+    let cancel_active =
+        |task: &mut Option<tokio::task::JoinHandle<()>>,
+         clock: &mut Option<Arc<PlaybackClock>>,
+         frame_tx: &watch::Sender<Option<Arc<RenderImage>>>| {
+            if let Some(c) = clock.take() {
+                c.cancelled.store(true, Ordering::Relaxed);
+            }
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
+            let _ = frame_tx.send(None);
+        };
 
     while let Some(cmd) = ctrl_rx.recv().await {
         match cmd {
+            ControlCmd::Prefetch { video_id } => {
+                if video_id.trim().is_empty() || cached_media_path(&cache_dir, &video_id).is_file()
+                {
+                    continue;
+                }
+                if prefetch_in_flight
+                    .as_ref()
+                    .is_some_and(|(id, h)| id == &video_id && !h.is_finished())
+                {
+                    continue;
+                }
+                let Some(ytdlp) = locate_ytdlp(&ytdlp_override, &bin_dir) else {
+                    continue;
+                };
+                let cache = cache_dir.clone();
+                let vid = video_id.clone();
+                let handle = tokio::spawn(async move {
+                    if let Err(err) = prefetch_to_cache(&ytdlp, &cache, &vid).await {
+                        tracing::debug!(video_id = %vid, error = %err, "background prefetch failed");
+                    }
+                });
+                prefetch_in_flight = Some((video_id, handle));
+            }
             ControlCmd::Play {
                 video_id,
                 start_position_secs,
             } => {
-                if let Some(prev) = load_task.take() {
-                    prev.abort();
-                }
+                cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
                 let _ = audio_tx.send(AudioThreadCmd::Stop);
 
                 let Some(ytdlp) = locate_ytdlp(&ytdlp_override, &bin_dir) else {
-                    let msg =
-                        "yt-dlp not found — install yt-dlp or click 'Install yt-dlp' in Settings"
-                            .to_owned();
+                    let msg = "yt-dlp not found — install yt-dlp or click 'Install yt-dlp' in App & Updates".to_owned();
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = Some(video_id.clone());
-                        snap.status = PlaybackStatus::Error(msg.clone());
+                        snap.status = PlaybackStatus::Error(msg);
                         snap.ytdlp_path = None;
                     });
                     continue;
                 };
 
+                let ffmpeg = locate_ffmpeg(&bin_dir);
                 snapshot_tx.send_modify(|snap| {
                     snap.video_id = Some(video_id.clone());
                     snap.status = PlaybackStatus::Loading(video_id.clone());
                     snap.position_secs = start_position_secs.max(0.0);
                     snap.ytdlp_path = Some(ytdlp.clone());
+                    snap.ffmpeg_path = ffmpeg.clone();
                 });
+
+                let clock = Arc::new(PlaybackClock::new(start_position_secs));
+                active_clock = Some(Arc::clone(&clock));
+                active_video_id = Some(video_id.clone());
 
                 let vol_f32 = volume_to_linear(volume);
                 let audio_tx_clone = audio_tx.clone();
                 let snap_tx_clone = snapshot_tx.clone();
+                let frame_tx_clone = video_frame_tx.clone();
                 let ev_tx_clone = event_tx.clone();
+                let use_video = video_enabled;
+                let cached = cached_media_path(&cache_dir, &video_id);
+                let cached_file = cached.is_file().then_some(cached);
 
-                load_task = Some(tokio::spawn(async move {
-                    match resolve_and_open_stream(&ytdlp, &video_id).await {
-                        Ok(stream) => {
-                            let _ = audio_tx_clone.send(AudioThreadCmd::PlayStream {
-                                video_id,
-                                stream,
-                                start_position: Duration::from_secs_f64(
-                                    start_position_secs.max(0.0),
-                                ),
-                                volume: vol_f32,
-                            });
-                        }
-                        Err(err) => {
-                            let reason = err.to_string();
-                            tracing::warn!(video_id = %video_id, error = %reason, "failed to load YouTube audio stream");
-                            snap_tx_clone.send_modify(|snap| {
-                                snap.status = PlaybackStatus::Error(reason.clone());
-                            });
-                            let _ = ev_tx_clone.send(PlayerEvent::TrackFailed { video_id, reason });
-                        }
+                active_task = Some(tokio::spawn(async move {
+                    let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
+                        run_ffmpeg_av_pipeline(
+                            &ytdlp,
+                            &ffmpeg_path,
+                            &video_id,
+                            cached_file.as_deref(),
+                            start_position_secs,
+                            vol_f32,
+                            clock,
+                            audio_tx_clone,
+                            frame_tx_clone,
+                        )
+                        .await
+                    } else {
+                        run_audio_only_pipeline(
+                            &ytdlp,
+                            &video_id,
+                            cached_file.as_deref(),
+                            start_position_secs,
+                            vol_f32,
+                            clock,
+                            audio_tx_clone,
+                        )
+                        .await
+                    };
+
+                    if let Err(err) = res {
+                        let reason = err.to_string();
+                        tracing::warn!(video_id = %video_id, error = %reason, "media pipeline failed");
+                        snap_tx_clone.send_modify(|snap| {
+                            snap.status = PlaybackStatus::Error(reason.clone());
+                        });
+                        let _ = ev_tx_clone.send(PlayerEvent::TrackFailed { video_id, reason });
                     }
                 }));
             }
             ControlCmd::Pause => {
+                if let Some(c) = &active_clock {
+                    c.paused.store(true, Ordering::Relaxed);
+                }
                 let _ = audio_tx.send(AudioThreadCmd::Pause);
             }
             ControlCmd::Resume => {
+                if let Some(c) = &active_clock {
+                    c.paused.store(false, Ordering::Relaxed);
+                }
                 let _ = audio_tx.send(AudioThreadCmd::Resume);
             }
             ControlCmd::Stop => {
-                if let Some(prev) = load_task.take() {
-                    prev.abort();
-                }
+                cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
+                active_video_id = None;
                 let _ = audio_tx.send(AudioThreadCmd::Stop);
             }
             ControlCmd::SetVolume(vol) => {
@@ -265,7 +518,71 @@ async fn run_control_loop(
                 let _ = audio_tx.send(AudioThreadCmd::SetVolume(volume_to_linear(volume)));
             }
             ControlCmd::Seek(secs) => {
-                let _ = audio_tx.send(AudioThreadCmd::Seek(Duration::from_secs_f64(secs.max(0.0))));
+                if let Some(vid) = active_video_id.clone() {
+                    let _ = audio_tx.send(AudioThreadCmd::Stop);
+                    cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
+                    // Re-start pipeline at the new seek offset for accurate A/V sync.
+                    let Some(ytdlp) = locate_ytdlp(&ytdlp_override, &bin_dir) else {
+                        continue;
+                    };
+                    let ffmpeg = locate_ffmpeg(&bin_dir);
+                    let clock = Arc::new(PlaybackClock::new(secs));
+                    active_clock = Some(Arc::clone(&clock));
+                    let vol_f32 = volume_to_linear(volume);
+                    let audio_tx_clone = audio_tx.clone();
+                    let snap_tx_clone = snapshot_tx.clone();
+                    let frame_tx_clone = video_frame_tx.clone();
+                    let ev_tx_clone = event_tx.clone();
+                    let use_video = video_enabled;
+                    let cached = cached_media_path(&cache_dir, &vid);
+                    let cached_file = cached.is_file().then_some(cached);
+                    active_task = Some(tokio::spawn(async move {
+                        let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
+                            run_ffmpeg_av_pipeline(
+                                &ytdlp,
+                                &ffmpeg_path,
+                                &vid,
+                                cached_file.as_deref(),
+                                secs,
+                                vol_f32,
+                                clock,
+                                audio_tx_clone,
+                                frame_tx_clone,
+                            )
+                            .await
+                        } else {
+                            run_audio_only_pipeline(
+                                &ytdlp,
+                                &vid,
+                                cached_file.as_deref(),
+                                secs,
+                                vol_f32,
+                                clock,
+                                audio_tx_clone,
+                            )
+                            .await
+                        };
+                        if let Err(err) = res {
+                            let reason = err.to_string();
+                            snap_tx_clone.send_modify(|snap| {
+                                snap.status = PlaybackStatus::Error(reason.clone());
+                            });
+                            let _ = ev_tx_clone.send(PlayerEvent::TrackFailed {
+                                video_id: vid,
+                                reason,
+                            });
+                        }
+                    }));
+                }
+            }
+            ControlCmd::SetVideoEnabled(enabled) => {
+                video_enabled = enabled;
+                if !enabled {
+                    let _ = video_frame_tx.send(None);
+                }
+            }
+            ControlCmd::SetOutputDevice(device_name) => {
+                let _ = audio_tx.send(AudioThreadCmd::SetOutputDevice(device_name));
             }
             ControlCmd::SetYtdlpOverride(path) => {
                 ytdlp_override = path;
@@ -274,44 +591,416 @@ async fn run_control_loop(
                     snap.ytdlp_path = found;
                 });
             }
-            ControlCmd::RefreshYtdlp => {
-                let found = locate_ytdlp(&ytdlp_override, &bin_dir);
+            ControlCmd::RefreshTools => {
+                let ytdlp = locate_ytdlp(&ytdlp_override, &bin_dir);
+                let ffmpeg = locate_ffmpeg(&bin_dir);
                 snapshot_tx.send_modify(|snap| {
-                    snap.ytdlp_path = found;
+                    snap.ytdlp_path = ytdlp;
+                    snap.ffmpeg_path = ffmpeg;
                 });
             }
         }
     }
 }
 
+/// Streams `yt-dlp` → `ffmpeg` (or reads directly from a prefetched cache file for instant start),
+/// outputting buffered 48 kHz stereo PCM audio over loopback TCP and 480×270 24fps BGRA video
+/// frames over stdout, paced by the master audio clock.
+#[allow(clippy::too_many_arguments)]
+async fn run_ffmpeg_av_pipeline(
+    ytdlp_path: &Path,
+    ffmpeg_path: &Path,
+    video_id: &str,
+    cached_file: Option<&Path>,
+    start_position_secs: f64,
+    volume: f32,
+    clock: Arc<PlaybackClock>,
+    audio_tx: std_mpsc::Sender<AudioThreadCmd>,
+    video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+) -> Result<()> {
+    let audio_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("bind local audio loopback")?;
+    let audio_port = audio_listener.local_addr()?.port();
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let scale_filter = format!(
+        "scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=decrease,\
+         pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=0x111111,fps={VIDEO_FPS}"
+    );
+    let audio_endpoint = format!("tcp://127.0.0.1:{audio_port}");
+
+    let mut ff_cmd = Command::new(ffmpeg_path);
+    ff_cmd.args(["-hide_banner", "-loglevel", "error"]);
+
+    let _yt_guard = if let Some(file_path) = cached_file {
+        if start_position_secs > 1.0 {
+            ff_cmd.args(["-ss", &format!("{start_position_secs:.2}")]);
+        }
+        ff_cmd.arg("-i").arg(file_path);
+        None
+    } else {
+        let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
+        let mut yt_cmd = std::process::Command::new(ytdlp_path);
+        yt_cmd
+            .args([
+                "--no-playlist",
+                "--quiet",
+                "--no-warnings",
+                "--no-part",
+                "--no-continue",
+                "-f",
+                "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
+                "-o",
+                "-",
+                &youtube_url,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        hide_windows_console(&mut yt_cmd);
+
+        let mut yt_child = yt_cmd.spawn().context("spawn yt-dlp")?;
+        let yt_stdout = yt_child.stdout.take().context("missing yt-dlp stdout")?;
+        ff_cmd.args(["-i", "pipe:0"]);
+        if start_position_secs > 1.0 {
+            ff_cmd.args(["-ss", &format!("{start_position_secs:.2}")]);
+        }
+        ff_cmd.stdin(Stdio::from(yt_stdout));
+        Some(ChildGuard(yt_child))
+    };
+
+    ff_cmd
+        .args([
+            "-map",
+            "0:a:0",
+            "-f",
+            "f32le",
+            "-ar",
+            &AUDIO_SAMPLE_RATE.to_string(),
+            "-ac",
+            &AUDIO_CHANNELS.to_string(),
+            &audio_endpoint,
+            "-map",
+            "0:v:0?",
+            "-vf",
+            &scale_filter,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        ff_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut ff_child = ff_cmd.spawn().context("spawn ffmpeg")?;
+    let mut ff_stdout = ff_child.stdout.take().context("missing ffmpeg stdout")?;
+
+    let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE_CAPACITY);
+    let vid_owned = video_id.to_owned();
+    let audio_clock = Arc::clone(&clock);
+    let audio_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = audio_listener.accept().await else {
+            return Err(anyhow::anyhow!("ffmpeg never connected to audio loopback"));
+        };
+        let mut started = false;
+        let mut raw_buf = vec![0u8; PCM_CHUNK_SAMPLES * 4];
+        let mut leftover = Vec::<u8>::new();
+
+        loop {
+            if audio_clock.is_cancelled() {
+                break;
+            }
+            let n = stream.read(&mut raw_buf).await?;
+            if n == 0 {
+                break;
+            }
+
+            let bytes = if leftover.is_empty() {
+                &raw_buf[..n]
+            } else {
+                leftover.extend_from_slice(&raw_buf[..n]);
+                &leftover[..]
+            };
+
+            let (chunks, rest) = bytes.as_chunks::<4>();
+            let mut samples = Vec::with_capacity(chunks.len());
+            for &chunk in chunks {
+                samples.push(f32::from_le_bytes(chunk));
+            }
+
+            leftover = rest.to_vec();
+
+            if !samples.is_empty() && !started {
+                started = true;
+                let _ = audio_tx.send(AudioThreadCmd::StartBuffered {
+                    video_id: vid_owned.clone(),
+                    rx: pcm_rx,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    channels: AUDIO_CHANNELS,
+                    clock: Arc::clone(&audio_clock),
+                    volume,
+                });
+                if pcm_tx.send(samples).is_err() {
+                    break;
+                }
+                break_if_cancelled(&audio_clock);
+                return stream_remaining_pcm(stream, leftover, pcm_tx, audio_clock).await;
+            }
+        }
+        if !started {
+            bail!("ffmpeg produced no audio samples");
+        }
+        Ok(())
+    });
+
+    // Video frame reader task synced to the master audio clock.
+    let video_clock = Arc::clone(&clock);
+    let video_task = tokio::spawn(async move {
+        let mut frame_index: u64 = 0;
+        let mut frame_buf = vec![0u8; VIDEO_FRAME_BYTES];
+
+        loop {
+            if video_clock.is_cancelled() {
+                break;
+            }
+            if ff_stdout.read_exact(&mut frame_buf).await.is_err() {
+                break;
+            }
+            let frame_pts = start_position_secs + (frame_index as f64 / VIDEO_FPS);
+            frame_index += 1;
+
+            // Wait while paused or while video is ahead of the audio clock.
+            loop {
+                if video_clock.is_cancelled() {
+                    return;
+                }
+                if video_clock.is_paused() {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    continue;
+                }
+                let audio_pos = video_clock.position_secs();
+                let ahead = frame_pts - audio_pos;
+                if ahead > 0.015 {
+                    let wait_ms = ((ahead * 1000.0) as u64).min(40);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                } else {
+                    break;
+                }
+            }
+
+            // Drop stale frames if video fell noticeably behind audio.
+            let behind = video_clock.position_secs() - frame_pts;
+            if behind > 0.15 {
+                continue;
+            }
+
+            if let Some(rgba) = RgbaImage::from_raw(VIDEO_WIDTH, VIDEO_HEIGHT, frame_buf.clone()) {
+                let render_img =
+                    Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(rgba), 1)));
+                let _ = video_frame_tx.send(Some(render_img));
+            }
+        }
+    });
+
+    let audio_res = audio_task.await.context("audio task panicked")?;
+    let _ = video_task.await;
+    let status = ff_child.wait().await;
+    audio_res?;
+    if let Ok(exit) = status
+        && !exit.success()
+        && !clock.is_cancelled()
+    {
+        tracing::debug!(?exit, "ffmpeg exited non-zero after playback");
+    }
+    Ok(())
+}
+
+fn break_if_cancelled(clock: &PlaybackClock) -> bool {
+    clock.is_cancelled()
+}
+
+async fn stream_remaining_pcm(
+    mut stream: tokio::net::TcpStream,
+    mut leftover: Vec<u8>,
+    pcm_tx: std_mpsc::SyncSender<Vec<f32>>,
+    clock: Arc<PlaybackClock>,
+) -> Result<()> {
+    let mut raw_buf = vec![0u8; PCM_CHUNK_SAMPLES * 4];
+    loop {
+        if clock.is_cancelled() {
+            break;
+        }
+        let n = stream.read(&mut raw_buf).await?;
+        if n == 0 {
+            break;
+        }
+        let bytes = if leftover.is_empty() {
+            &raw_buf[..n]
+        } else {
+            leftover.extend_from_slice(&raw_buf[..n]);
+            &leftover[..]
+        };
+        let (chunks, rest) = bytes.as_chunks::<4>();
+        let mut samples = Vec::with_capacity(chunks.len());
+        for &chunk in chunks {
+            samples.push(f32::from_le_bytes(chunk));
+        }
+        leftover = rest.to_vec();
+        if !samples.is_empty() {
+            // Send with backpressure on a blocking thread so tokio workers stay responsive.
+            let tx_clone = pcm_tx.clone();
+            let sent = tokio::task::spawn_blocking(move || tx_clone.send(samples)).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Audio-only fallback pipeline using a cached file or `yt-dlp` → `StreamDownload<ProcessStream>`
+/// → background `rodio::Decoder` → [`BufferedPcmSource`].
+async fn run_audio_only_pipeline(
+    ytdlp_path: &Path,
+    video_id: &str,
+    cached_file: Option<&Path>,
+    start_position_secs: f64,
+    volume: f32,
+    clock: Arc<PlaybackClock>,
+    audio_tx: std_mpsc::Sender<AudioThreadCmd>,
+) -> Result<()> {
+    let vid_owned = video_id.to_owned();
+    if let Some(file_path) = cached_file.map(Path::to_path_buf) {
+        return tokio::task::spawn_blocking(move || -> Result<()> {
+            let file = std::fs::File::open(&file_path).context("open cached media")?;
+            let mut decoder =
+                Decoder::try_from(std::io::BufReader::new(file)).context("audio decode failed")?;
+            if start_position_secs > 1.0 {
+                let _ = decoder.try_seek(Duration::from_secs_f64(start_position_secs));
+            }
+            pump_decoder_to_audio(decoder, vid_owned, volume, clock, audio_tx)
+        })
+        .await
+        .context("audio decoder thread panicked")?;
+    }
+
+    let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let cmd = YtDlpCommand::new(youtube_url)
+        .yt_dlp_path(ytdlp_path.as_os_str())
+        .format("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio")
+        .into_command()
+        .args(["--no-playlist", "--no-warnings"]);
+
+    let params = ProcessStreamParams::new(cmd).context("failed to spawn yt-dlp")?;
+    let stream = StreamDownload::new::<ProcessStream>(
+        params,
+        TempStorageProvider::default(),
+        StreamSettings::default().cancel_on_drop(false),
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("failed to start yt-dlp audio stream: {err}"))?;
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut decoder =
+            Decoder::try_from(std::io::BufReader::new(stream)).context("audio decode failed")?;
+        if start_position_secs > 1.0 {
+            let _ = decoder.try_seek(Duration::from_secs_f64(start_position_secs));
+        }
+        pump_decoder_to_audio(decoder, vid_owned, volume, clock, audio_tx)
+    })
+    .await
+    .context("audio decoder thread panicked")?
+}
+
+fn pump_decoder_to_audio<R>(
+    decoder: Decoder<R>,
+    video_id: String,
+    volume: f32,
+    clock: Arc<PlaybackClock>,
+    audio_tx: std_mpsc::Sender<AudioThreadCmd>,
+) -> Result<()>
+where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+{
+    let sample_rate = decoder.sample_rate().get();
+    let channels = decoder.channels().get();
+    let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE_CAPACITY);
+
+    let _ = audio_tx.send(AudioThreadCmd::StartBuffered {
+        video_id,
+        rx: pcm_rx,
+        sample_rate,
+        channels,
+        clock: Arc::clone(&clock),
+        volume,
+    });
+
+    let mut chunk = Vec::with_capacity(PCM_CHUNK_SAMPLES);
+    for sample in decoder {
+        if clock.is_cancelled() {
+            break;
+        }
+        chunk.push(sample);
+        if chunk.len() >= PCM_CHUNK_SAMPLES {
+            let to_send = std::mem::replace(&mut chunk, Vec::with_capacity(PCM_CHUNK_SAMPLES));
+            if pcm_tx.send(to_send).is_err() {
+                break;
+            }
+        }
+    }
+    if !chunk.is_empty() && !clock.is_cancelled() {
+        let _ = pcm_tx.send(chunk);
+    }
+    Ok(())
+}
+
 fn run_audio_thread(
     rx: std_mpsc::Receiver<AudioThreadCmd>,
     snapshot_tx: watch::Sender<PlayerSnapshot>,
     event_tx: mpsc::UnboundedSender<PlayerEvent>,
+    video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+    mut preferred_device: Option<String>,
 ) {
-    let mut device_sink = DeviceSinkBuilder::open_default_sink().ok();
-    let mut player: Option<Player> = device_sink
-        .as_ref()
-        .map(|sink| Player::connect_new(sink.mixer()));
+    // Only open the OS audio device while actively playing to avoid idle xruns/underruns.
+    let mut device_sink: Option<rodio::MixerDeviceSink> = None;
+    let mut player: Option<Player> = None;
     let mut active_video_id: Option<String> = None;
-    let mut is_paused = false;
-    let mut base_position = Duration::ZERO;
-    let mut started_at: Option<Instant> = None;
+    let mut active_clock: Option<Arc<PlaybackClock>> = None;
 
     loop {
         match rx.recv_timeout(AUDIO_POLL_INTERVAL) {
             Ok(cmd) => match cmd {
-                AudioThreadCmd::PlayStream {
+                AudioThreadCmd::StartBuffered {
                     video_id,
-                    stream,
-                    start_position,
+                    rx: pcm_rx,
+                    sample_rate,
+                    channels,
+                    clock,
                     volume,
                 } => {
-                    if device_sink.is_none() {
-                        match DeviceSinkBuilder::open_default_sink() {
-                            Ok(sink) => {
-                                player = Some(Player::connect_new(sink.mixer()));
-                                device_sink = Some(sink);
+                    if let Some(p) = player.take() {
+                        p.stop();
+                    }
+                    let sink = match device_sink.take() {
+                        Some(existing) => existing,
+                        None => match open_output_sink(preferred_device.as_deref()) {
+                            Ok(mut s) => {
+                                s.log_on_drop(false);
+                                s
                             }
                             Err(err) => {
                                 let msg = format!("audio device unavailable: {err}");
@@ -324,84 +1013,57 @@ fn run_audio_thread(
                                 });
                                 continue;
                             }
-                        }
-                    }
+                        },
+                    };
 
-                    if let Some(p) = &player {
-                        p.stop();
-                    }
-                    if let Some(sink) = &device_sink {
-                        let new_player = Player::connect_new(sink.mixer());
-                        new_player.set_volume(volume);
-                        match Decoder::try_from(std::io::BufReader::new(stream)) {
-                            Ok(source) => {
-                                new_player.append(source);
-                                if start_position > Duration::from_secs(1) {
-                                    let _ = new_player.try_seek(start_position);
-                                }
-                                new_player.play();
-                                player = Some(new_player);
-                                active_video_id = Some(video_id.clone());
-                                is_paused = false;
-                                base_position = start_position;
-                                started_at = Some(Instant::now());
-                                snapshot_tx.send_modify(|snap| {
-                                    snap.video_id = Some(video_id);
-                                    snap.status = PlaybackStatus::Playing;
-                                    snap.position_secs = start_position.as_secs_f64();
-                                });
-                            }
-                            Err(err) => {
-                                let msg = format!("audio decode failed: {err}");
-                                tracing::warn!(video_id = %video_id, error = %msg, "decoder failed");
-                                active_video_id = None;
-                                started_at = None;
-                                snapshot_tx.send_modify(|snap| {
-                                    snap.status = PlaybackStatus::Error(msg.clone());
-                                });
-                                let _ = event_tx.send(PlayerEvent::TrackFailed {
-                                    video_id,
-                                    reason: msg,
-                                });
-                            }
-                        }
-                    }
+                    let new_player = Player::connect_new(sink.mixer());
+                    new_player.set_volume(volume);
+                    let source =
+                        BufferedPcmSource::new(pcm_rx, sample_rate, channels, Arc::clone(&clock));
+                    new_player.append(source);
+                    new_player.play();
+
+                    device_sink = Some(sink);
+                    player = Some(new_player);
+                    active_video_id = Some(video_id.clone());
+                    let pos = clock.position_secs();
+                    active_clock = Some(clock);
+
+                    snapshot_tx.send_modify(|snap| {
+                        snap.video_id = Some(video_id);
+                        snap.status = PlaybackStatus::Playing;
+                        snap.position_secs = pos;
+                    });
                 }
                 AudioThreadCmd::Pause => {
-                    if let Some(p) = &player
-                        && !is_paused
-                    {
-                        if let Some(t) = started_at.take() {
-                            base_position += t.elapsed();
-                        }
+                    if let Some(p) = &player {
                         p.pause();
-                        is_paused = true;
+                        let pos = active_clock
+                            .as_ref()
+                            .map(|c| c.position_secs())
+                            .unwrap_or(0.0);
                         snapshot_tx.send_modify(|snap| {
                             snap.status = PlaybackStatus::Paused;
-                            snap.position_secs = base_position.as_secs_f64();
+                            snap.position_secs = pos;
                         });
                     }
                 }
                 AudioThreadCmd::Resume => {
-                    if let Some(p) = &player
-                        && is_paused
-                    {
+                    if let Some(p) = &player {
                         p.play();
-                        is_paused = false;
-                        started_at = Some(Instant::now());
                         snapshot_tx.send_modify(|snap| {
                             snap.status = PlaybackStatus::Playing;
                         });
                     }
                 }
                 AudioThreadCmd::Stop => {
-                    if let Some(p) = &player {
+                    if let Some(p) = player.take() {
                         p.stop();
                     }
+                    device_sink = None;
                     active_video_id = None;
-                    is_paused = false;
-                    base_position = Duration::ZERO;
-                    started_at = None;
+                    active_clock = None;
+                    let _ = video_frame_tx.send(None);
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = None;
                         snap.status = PlaybackStatus::Idle;
@@ -413,17 +1075,11 @@ fn run_audio_thread(
                         p.set_volume(vol);
                     }
                 }
-                AudioThreadCmd::Seek(target) => {
-                    if let Some(p) = &player
-                        && p.try_seek(target).is_ok()
-                    {
-                        base_position = target;
-                        if !is_paused {
-                            started_at = Some(Instant::now());
-                        }
-                        snapshot_tx.send_modify(|snap| {
-                            snap.position_secs = target.as_secs_f64();
-                        });
+                AudioThreadCmd::SetOutputDevice(device_name) => {
+                    preferred_device = device_name;
+                    // Drop the sink so the next track/seek opens the newly chosen device.
+                    if player.is_none() {
+                        device_sink = None;
                     }
                 }
             },
@@ -431,10 +1087,11 @@ fn run_audio_thread(
                 if let (Some(p), Some(vid)) = (&player, active_video_id.as_ref()) {
                     if p.empty() {
                         let finished_id = vid.clone();
+                        player = None;
+                        device_sink = None;
                         active_video_id = None;
-                        started_at = None;
-                        base_position = Duration::ZERO;
-                        is_paused = false;
+                        active_clock = None;
+                        let _ = video_frame_tx.send(None);
                         snapshot_tx.send_modify(|snap| {
                             snap.video_id = None;
                             snap.status = PlaybackStatus::Idle;
@@ -443,8 +1100,10 @@ fn run_audio_thread(
                         let _ = event_tx.send(PlayerEvent::TrackFinished {
                             video_id: finished_id,
                         });
-                    } else if !is_paused && let Some(t) = started_at {
-                        let pos = (base_position + t.elapsed()).as_secs_f64();
+                    } else if let Some(clock) = &active_clock
+                        && !clock.is_paused()
+                    {
+                        let pos = clock.position_secs();
                         snapshot_tx.send_modify(|snap| {
                             snap.position_secs = pos;
                         });
@@ -456,30 +1115,131 @@ fn run_audio_thread(
     }
 }
 
-async fn resolve_and_open_stream(
-    ytdlp_path: &Path,
-    video_id: &str,
-) -> Result<StreamDownload<TempStorageProvider>> {
+#[cfg(target_os = "windows")]
+fn hide_windows_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_windows_console(_cmd: &mut std::process::Command) {}
+
+/// Lists available OS audio output device names for the Player device selector.
+pub fn list_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(desc) = dev.description() {
+            let name = desc.name().to_owned();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn open_output_sink(preferred_name: Option<&str>) -> Result<rodio::MixerDeviceSink> {
+    if let Some(wanted) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let host = rodio::cpal::default_host();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if dev.description().is_ok_and(|desc| desc.name() == wanted)
+                    && let Ok(builder) = DeviceSinkBuilder::from_device(dev)
+                    && let Ok(sink) = builder.open_sink_or_fallback()
+                {
+                    return Ok(sink);
+                }
+            }
+        }
+        tracing::warn!(device = %wanted, "preferred audio device not found; falling back to default");
+    }
+    DeviceSinkBuilder::open_default_sink().map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+fn cached_media_path(cache_dir: &Path, video_id: &str) -> PathBuf {
+    let safe_id: String = video_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    cache_dir.join(format!("{safe_id}.mp4"))
+}
+
+async fn prefetch_to_cache(ytdlp_path: &Path, cache_dir: &Path, video_id: &str) -> Result<()> {
+    std::fs::create_dir_all(cache_dir)?;
+    let target = cached_media_path(cache_dir, video_id);
+    if target.is_file() {
+        return Ok(());
+    }
+    let tmp = cache_dir.join(format!(
+        ".{}.{}.part.mp4",
+        video_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>(),
+        uuid::Uuid::new_v4()
+    ));
+
     let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
-    // Stream audio directly through yt-dlp so YouTube's headers, JS n-sig/PO-token
-    // challenges, and throttling workarounds are handled natively (direct HTTP URLs
-    // fetched outside yt-dlp frequently return 403 Forbidden).
-    let cmd = YtDlpCommand::new(youtube_url)
-        .yt_dlp_path(ytdlp_path.as_os_str())
-        .format("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio")
-        .into_command()
-        .args(["--no-playlist", "--no-warnings"]);
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args([
+        "--no-playlist",
+        "--quiet",
+        "--no-warnings",
+        "--no-part",
+        "-f",
+        "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
+        "-o",
+    ])
+    .arg(&tmp)
+    .arg(&youtube_url)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
-    let params = ProcessStreamParams::new(cmd).context("failed to spawn yt-dlp")?;
-    let reader = StreamDownload::new::<ProcessStream>(
-        params,
-        TempStorageProvider::default(),
-        StreamSettings::default().cancel_on_drop(false),
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("failed to start yt-dlp audio stream: {err}"))?;
+    let status = cmd.status().await.context("run yt-dlp prefetch")?;
+    if !status.success() || !tmp.is_file() {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("yt-dlp prefetch exited with {status}");
+    }
+    std::fs::rename(&tmp, &target).context("commit prefetched track to cache")?;
+    prune_media_cache(cache_dir);
+    tracing::info!(video_id = %video_id, "prefetched upcoming track into local cache");
+    Ok(())
+}
 
-    Ok(reader)
+fn prune_media_cache(cache_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_CACHED_TRACKS {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let to_remove = files.len().saturating_sub(MAX_CACHED_TRACKS);
+    for (_, path) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Converts a 0..=100 UI percentage to a perceptually smooth amplitude gain.
@@ -497,21 +1257,29 @@ pub fn locate_ytdlp(override_path: &str, bin_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    locate_binary("yt-dlp", bin_dir)
+}
 
+/// Finds `ffmpeg` from the app's managed `bin/` dir or system `PATH`.
+pub fn locate_ffmpeg(bin_dir: &Path) -> Option<PathBuf> {
+    locate_binary("ffmpeg", bin_dir)
+}
+
+fn locate_binary(base_name: &str, bin_dir: &Path) -> Option<PathBuf> {
     let binary_name = if cfg!(target_os = "windows") {
-        "yt-dlp.exe"
+        format!("{base_name}.exe")
     } else {
-        "yt-dlp"
+        base_name.to_owned()
     };
 
-    let managed = bin_dir.join(binary_name);
+    let managed = bin_dir.join(&binary_name);
     if managed.is_file() {
         return Some(managed);
     }
 
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary_name);
+        let candidate = dir.join(&binary_name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -567,16 +1335,72 @@ mod tests {
         assert_eq!(volume_to_linear(150), 1.0);
     }
 
+    #[test]
+    fn buffered_pcm_source_outputs_silence_on_empty_and_ends_on_close() {
+        let (tx, rx) = std_mpsc::sync_channel(4);
+        let clock = Arc::new(PlaybackClock::new(0.0));
+        let mut src =
+            BufferedPcmSource::new(rx, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, Arc::clone(&clock));
+
+        // Empty channel yields silence without blocking.
+        assert_eq!(src.next(), Some(0.0));
+        assert!(tx.send(vec![0.5, -0.5]).is_ok());
+        assert_eq!(src.next(), Some(0.5));
+        assert_eq!(src.next(), Some(-0.5));
+        assert_eq!(clock.played_frames.load(Ordering::Relaxed), 1);
+
+        drop(tx);
+        assert_eq!(src.next(), None);
+    }
+
     #[tokio::test]
-    #[ignore = "requires network and yt-dlp"]
-    async fn streams_and_decodes_youtube_audio() -> Result<()> {
+    #[ignore = "requires network, yt-dlp, and ffmpeg"]
+    async fn streams_video_and_audio_from_youtube() -> Result<()> {
         let ytdlp = locate_ytdlp("", Path::new("/nonexistent")).context("yt-dlp not in PATH")?;
-        let stream = resolve_and_open_stream(&ytdlp, "r6L-GUOAhGo").await?;
-        let mut decoder =
-            tokio::task::spawn_blocking(move || Decoder::try_from(std::io::BufReader::new(stream)))
-                .await??;
-        let sample = decoder.next();
-        assert!(sample.is_some(), "expected decoded PCM sample");
+        let ffmpeg = locate_ffmpeg(Path::new("/nonexistent")).context("ffmpeg not in PATH")?;
+        let clock = Arc::new(PlaybackClock::new(0.0));
+        let (audio_tx, audio_rx) = std_mpsc::channel();
+        let (frame_tx, mut frame_rx) = watch::channel(None);
+
+        let clock_clone = Arc::clone(&clock);
+        let task = tokio::spawn(async move {
+            let _ = run_ffmpeg_av_pipeline(
+                &ytdlp,
+                &ffmpeg,
+                "r6L-GUOAhGo",
+                None,
+                0.0,
+                0.5,
+                clock_clone,
+                audio_tx,
+                frame_tx,
+            )
+            .await;
+        });
+
+        let got_frame = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                frame_rx.changed().await.ok()?;
+                if frame_rx.borrow().is_some() {
+                    return Some(());
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        clock.cancelled.store(true, Ordering::Relaxed);
+        task.abort();
+
+        assert!(
+            got_frame.is_some(),
+            "expected at least one decoded BGRA video frame"
+        );
+        assert!(
+            audio_rx.try_recv().is_ok(),
+            "expected StartBuffered audio command"
+        );
         Ok(())
     }
 }

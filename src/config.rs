@@ -96,6 +96,10 @@ pub struct AppConfig {
     pub cached_profile: Option<CachedUserProfile>,
     /// Whether this desktop app outputs Song Requests YouTube audio locally.
     pub local_audio_enabled: bool,
+    /// Whether native GPU video frames are rendered inside the Player card (requires `ffmpeg`).
+    pub video_enabled: bool,
+    /// Optional OS audio output device name (`None` = system default).
+    pub audio_output_device: Option<String>,
     /// Local volume multiplier (0..=100), kept in sync with Twir SR volume.
     pub volume: u8,
     /// Optional custom path to the `yt-dlp` binary; auto-detected from PATH if empty.
@@ -121,6 +125,8 @@ impl Default for AppConfig {
             channel_label: None,
             cached_profile: None,
             local_audio_enabled: true,
+            video_enabled: true,
+            audio_output_device: None,
             volume: 50,
             ytdlp_path: String::new(),
             discord_rpc_enabled: true,
@@ -232,6 +238,10 @@ impl AppStore {
 
     pub fn bin_dir(&self) -> PathBuf {
         self.data_dir.join("bin")
+    }
+
+    pub fn media_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("media_cache")
     }
 
     pub fn load_config(&self) -> AppConfig {

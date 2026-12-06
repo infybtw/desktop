@@ -21,6 +21,7 @@ use crate::discord_rpc::{DiscordRpcService, DiscordRpcStatus, PresenceTrack};
 use crate::oauth;
 use crate::player::{
     NativeAudioPlayer, PlaybackStatus, PlayerEvent, PlayerSnapshot, download_managed_ytdlp,
+    list_output_devices,
 };
 use crate::twir_api::{
     NowPlayingTrack, PlaybackState, QueueItem, SongRequestMode, SongRequestsSettings, TwirClient,
@@ -28,7 +29,8 @@ use crate::twir_api::{
 use crate::updater::{self, APP_VERSION, UpdateStatus};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
-const UI_TICK_INTERVAL: Duration = Duration::from_millis(500);
+const UI_TICK_IDLE: Duration = Duration::from_millis(250);
+const UI_TICK_VIDEO: Duration = Duration::from_millis(40);
 const POSITION_SYNC_EVERY_TICKS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,9 @@ pub struct TwirDesktopApp {
 
     pub(crate) thumb_video_id: Option<String>,
     pub(crate) thumb_image: Option<Arc<Image>>,
+    pub(crate) video_frame: Option<Arc<RenderImage>>,
+    retired_video_frames: Vec<Arc<RenderImage>>,
+    pub(crate) output_devices: Vec<String>,
 
     pub(crate) queue: Vec<QueueItem>,
     pub(crate) remote_playback: Option<PlaybackState>,
@@ -167,9 +172,13 @@ impl TwirDesktopApp {
         let (audio, mut player_events) = NativeAudioPlayer::spawn(
             rt.handle(),
             store.bin_dir(),
+            store.media_cache_dir(),
             config.volume,
+            config.video_enabled,
+            config.audio_output_device.clone(),
             config.ytdlp_path.clone(),
         );
+        let output_devices = list_output_devices();
         let discord =
             DiscordRpcService::spawn(config.discord_rpc_enabled, config.discord_app_id.clone());
 
@@ -264,9 +273,15 @@ impl TwirDesktopApp {
 
         cx.spawn(async move |this, cx| {
             let mut sync_elapsed = Duration::from_secs(10);
+            let mut fast_tick = false;
             loop {
-                cx.background_executor().timer(UI_TICK_INTERVAL).await;
-                sync_elapsed += UI_TICK_INTERVAL;
+                let tick = if fast_tick {
+                    UI_TICK_VIDEO
+                } else {
+                    UI_TICK_IDLE
+                };
+                cx.background_executor().timer(tick).await;
+                sync_elapsed += tick;
 
                 let mut drained = Vec::new();
                 while let Ok(ev) = bg_rx.try_recv() {
@@ -278,17 +293,22 @@ impl TwirDesktopApp {
                     sync_elapsed = Duration::ZERO;
                 }
 
+                let mut next_fast = false;
                 let alive = this.update(cx, |app, cx| {
                     for ev in drained {
                         app.handle_bg_event(ev, cx);
                     }
                     app.audio_snapshot = app.audio.snapshot();
                     app.discord_status = app.discord.status();
+                    app.poll_video_frame();
+                    next_fast = app.config.video_enabled
+                        && app.audio_snapshot.status == PlaybackStatus::Playing;
                     if should_sync {
                         app.trigger_background_sync();
                     }
                     cx.notify();
                 });
+                fast_tick = next_fast;
                 if alive.is_err() {
                     break;
                 }
@@ -324,6 +344,9 @@ impl TwirDesktopApp {
             logo_image,
             thumb_video_id: None,
             thumb_image: None,
+            video_frame: None,
+            retired_video_frames: Vec::new(),
+            output_devices,
             queue: Vec::new(),
             remote_playback: None,
             now_playing: None,
@@ -460,6 +483,7 @@ impl TwirDesktopApp {
                 }
                 self.ensure_current_thumbnail();
                 self.reconcile_local_audio();
+                self.prefetch_upcoming_track();
                 self.reconcile_discord_presence();
             }
             BgEvent::SrSettingsLoaded(settings) => {
@@ -522,6 +546,89 @@ impl TwirDesktopApp {
                 let _ = tx.send(BgEvent::AvatarLoaded { url, image });
             }
         });
+    }
+
+    fn poll_video_frame(&mut self) {
+        let next = self.audio.latest_video_frame();
+        let changed = match (&self.video_frame, &next) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some(old) = self.video_frame.take() {
+                self.retired_video_frames.push(old);
+            }
+            self.video_frame = next;
+        }
+    }
+
+    fn prefetch_upcoming_track(&self) {
+        if !self.config.local_audio_enabled {
+            return;
+        }
+        let current_vid = self
+            .remote_playback
+            .as_ref()
+            .map(|p| p.video_id.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(next_item) = self
+            .queue
+            .iter()
+            .find(|item| Some(item.id.as_str()) != current_vid)
+        {
+            self.audio.prefetch(next_item.id.clone());
+        }
+    }
+
+    pub(crate) fn toggle_video_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.video_enabled = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.audio.set_video_enabled(enabled);
+        if !enabled && let Some(old) = self.video_frame.take() {
+            self.retired_video_frames.push(old);
+        }
+        if let Some(remote) = &self.remote_playback
+            && remote.is_playing
+            && self.config.local_audio_enabled
+        {
+            self.audio.play(
+                remote.video_id.clone(),
+                self.audio_snapshot.position_secs.max(remote.position),
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_output_device(&mut self, cx: &mut Context<Self>) {
+        self.output_devices = list_output_devices();
+        let next_device = match self.config.audio_output_device.as_deref() {
+            None => self.output_devices.first().cloned(),
+            Some(current) => match self.output_devices.iter().position(|d| d == current) {
+                Some(idx) if idx + 1 < self.output_devices.len() => {
+                    Some(self.output_devices[idx + 1].clone())
+                }
+                _ => None,
+            },
+        };
+        self.config.audio_output_device = next_device.clone();
+        let _ = self.store.save_config(&self.config);
+        self.audio.set_output_device(next_device);
+        // Restart active stream at current position so the new output device applies immediately.
+        if let Some(remote) = &self.remote_playback
+            && remote.is_playing
+            && self.config.local_audio_enabled
+        {
+            let pos = self.audio_snapshot.position_secs.max(remote.position);
+            self.audio.stop();
+            self.audio.play(remote.video_id.clone(), pos);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_output_devices(&mut self, cx: &mut Context<Self>) {
+        self.output_devices = list_output_devices();
+        cx.notify();
     }
 
     fn ensure_current_thumbnail(&mut self) {
@@ -1154,6 +1261,7 @@ impl TwirDesktopApp {
 
         let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
         let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
+        let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
 
         div()
             .w(px(244.))
@@ -1253,8 +1361,12 @@ impl TwirDesktopApp {
                         discord_ok,
                     ))
                     .child(sidebar_status_row(
-                        "Audio engine",
-                        if ytdlp_ok { "yt-dlp ready" } else { "Missing" },
+                        "Media engine",
+                        match (ytdlp_ok, ffmpeg_ok) {
+                            (true, true) => "Video + Audio",
+                            (true, false) => "Audio only",
+                            (false, _) => "yt-dlp missing",
+                        },
                         ytdlp_ok,
                     ))
                     .child(
@@ -1519,6 +1631,9 @@ fn sidebar_status_row(name: &str, value: &str, ok: bool) -> Div {
 
 impl Render for TwirDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for old in self.retired_video_frames.drain(..) {
+            let _ = window.drop_image(old);
+        }
         self.sync_sr_inputs_if_dirty(window, cx);
 
         if !self.signed_in && self.active_tab == NavTab::SongRequests {

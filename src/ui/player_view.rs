@@ -219,11 +219,11 @@ impl TwirDesktopApp {
                     .flex()
                     .flex_col()
                     .gap_3p5()
-                    // Cover preview
+                    // Live native GPU video (or YouTube thumbnail while loading / audio-only)
                     .child(
                         div()
                             .w_full()
-                            .h(px(184.))
+                            .h(px(192.))
                             .rounded_md()
                             .bg(theme::bg_canvas())
                             .border_1()
@@ -232,7 +232,12 @@ impl TwirDesktopApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if let Some(thumb) = &self.thumb_image {
+                            .child(if let Some(frame) = &self.video_frame {
+                                img(Arc::clone(frame))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else if let Some(thumb) = &self.thumb_image {
                                 img(Arc::clone(thumb))
                                     .size_full()
                                     .object_fit(ObjectFit::Cover)
@@ -368,7 +373,7 @@ impl TwirDesktopApp {
                             .child(Slider::new(&self.volume_slider)),
                     ),
             )
-            // Card footer: local audio output toggle
+            // Card footer: local audio, video toggle, and OS audio output device selector
             .child(
                 div()
                     .px_4()
@@ -376,20 +381,102 @@ impl TwirDesktopApp {
                     .border_t_1()
                     .border_color(theme::border_subtle())
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_2p5()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::ink_muted())
-                            .child("Desktop audio output"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child("Desktop audio output"),
+                            )
+                            .child(
+                                Switch::new("toggle-local-audio")
+                                    .checked(self.config.local_audio_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.toggle_local_audio(*checked, cx);
+                                    })),
+                            ),
                     )
                     .child(
-                        Switch::new("toggle-local-audio")
-                            .checked(self.config.local_audio_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.toggle_local_audio(*checked, cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(theme::ink_muted()).child(
+                                if self.audio_snapshot.ffmpeg_path.is_some() {
+                                    "Show YouTube video"
+                                } else {
+                                    "Video (install ffmpeg)"
+                                },
+                            ))
+                            .child(
+                                Switch::new("toggle-video-enabled")
+                                    .checked(
+                                        self.config.video_enabled
+                                            && self.audio_snapshot.ffmpeg_path.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.toggle_video_enabled(*checked, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_muted())
+                                            .child("Output device"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_secondary())
+                                            .truncate()
+                                            .child(
+                                                self.config
+                                                    .audio_output_device
+                                                    .clone()
+                                                    .unwrap_or_else(|| "System Default".to_owned()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("cycle-audio-device").label("Switch").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cycle_output_device(cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("refresh-audio-devices")
+                                            .ghost()
+                                            .label("↻")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_output_devices(cx);
+                                            })),
+                                    ),
+                            ),
                     ),
             )
     }
