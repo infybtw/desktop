@@ -1,0 +1,16 @@
+stages:
+  - check
+
+variables:
+  CARGO_TERM_COLOR: always
+
+check:rust:
+  stage: check
+  image: rust:latest
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends pkg-config libasound2-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libssl-dev
+    - rustup component add rustfmt clippy
+  script:
+    - cargo fmt --all --check
+    - cargo clippy --all-targets -- -D warnings
+    - cargo test

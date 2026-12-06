@@ -1,0 +1,521 @@
+//! Typed REST client for Twir's `/api/v1/*` endpoints with automatic OAuth token refresh.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::config::{AppStore, StoredTokens};
+use crate::oauth::{self, OAuthError};
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("not signed in to Twir")]
+    Unauthenticated,
+    #[error("OAuth refresh failed: {0}")]
+    OAuth(#[from] OAuthError),
+    #[error("HTTP transport error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Twir API error ({status}): {message}")]
+    Status { status: u16, message: String },
+    #[error("failed to save refreshed tokens: {0}")]
+    TokenStore(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct DataEnvelope<T> {
+    data: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum SongRequestMode {
+    Youtube,
+    Spotify,
+}
+
+impl SongRequestMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Youtube => "YouTube",
+            Self::Spotify => "Spotify",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Youtube => Self::Spotify,
+            Self::Spotify => Self::Youtube,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueueItem {
+    pub id: String,
+    pub title: String,
+    pub song_link: String,
+    pub duration_seconds: i64,
+    pub ordered_by_name: String,
+    pub ordered_by_display_name: String,
+    pub queue_position: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PlaybackState {
+    pub video_id: String,
+    pub title: String,
+    pub position: f64,
+    pub is_playing: bool,
+    pub volume: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CurrentSongResponse {
+    current: Option<PlaybackState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsUserSettings {
+    pub max_requests: i64,
+    pub min_watch_time: i64,
+    pub min_messages: i64,
+    pub min_follow_time: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsSongSettings {
+    pub min_length: i64,
+    pub max_length: i64,
+    pub min_views: i64,
+    pub accepted_categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsDenyList {
+    pub users: Vec<String>,
+    pub songs: Vec<String>,
+    pub channels: Vec<String>,
+    pub artists_names: Vec<String>,
+    pub words: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsUserTranslations {
+    pub denied: String,
+    pub max_requests: String,
+    pub min_messages: String,
+    pub min_watched: String,
+    pub min_follow: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsSongTranslations {
+    pub denied: String,
+    pub not_found: String,
+    pub already_in_queue: String,
+    pub age_restrictions: String,
+    pub cannot_get_information: String,
+    pub live: String,
+    pub max_length: String,
+    pub min_length: String,
+    pub requested_message: String,
+    pub maximum_ordered: String,
+    pub min_views: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsChannelTranslations {
+    pub denied: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsTranslations {
+    pub now_playing: String,
+    pub not_enabled: String,
+    pub no_text: String,
+    pub accept_only_when_online: String,
+    pub user: SongRequestsUserTranslations,
+    pub song: SongRequestsSongTranslations,
+    pub channel: SongRequestsChannelTranslations,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongRequestsSettings {
+    pub mode: SongRequestMode,
+    pub enabled: bool,
+    pub accept_only_when_online: bool,
+    pub max_requests: i64,
+    pub channel_points_reward_id: Option<String>,
+    pub kick_channel_points_reward_id: Option<String>,
+    #[serde(default)]
+    pub prioritize_channel_points_requests: bool,
+    pub announce_play: bool,
+    pub needed_votes_for_skip: i64,
+    pub user: SongRequestsUserSettings,
+    pub song: SongRequestsSongSettings,
+    pub deny_list: SongRequestsDenyList,
+    pub translations: SongRequestsTranslations,
+    pub take_song_from_donation_messages: bool,
+    pub player_no_cookie_mode: bool,
+    pub volume: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NowPlayingTrack {
+    pub artist: String,
+    pub title: String,
+    pub image_url: Option<String>,
+    pub canvas_url: Option<String>,
+    pub url: Option<String>,
+    pub progress_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NowPlayingResponse {
+    data: Option<NowPlayingTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveChannelResponse {
+    channel_id: Uuid,
+}
+
+#[derive(Debug)]
+struct AuthState {
+    origin: String,
+    client_id: String,
+    channel_id: Option<Uuid>,
+    tokens: Option<StoredTokens>,
+}
+
+/// Cloneable Twir REST client with serialized token refresh to honor refresh-token rotation.
+#[derive(Clone)]
+pub struct TwirClient {
+    http: reqwest::Client,
+    store: AppStore,
+    auth: Arc<Mutex<AuthState>>,
+}
+
+impl TwirClient {
+    pub fn new(
+        store: AppStore,
+        origin: String,
+        client_id: String,
+        channel_id: Option<Uuid>,
+        tokens: Option<StoredTokens>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .user_agent(concat!("twir-desktop/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            store,
+            auth: Arc::new(Mutex::new(AuthState {
+                origin,
+                client_id,
+                channel_id,
+                tokens,
+            })),
+        }
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub async fn update_connection(
+        &self,
+        origin: String,
+        client_id: String,
+        channel_id: Option<Uuid>,
+    ) {
+        let mut guard = self.auth.lock().await;
+        guard.origin = origin;
+        guard.client_id = client_id;
+        guard.channel_id = channel_id;
+    }
+
+    pub async fn set_tokens(&self, tokens: Option<StoredTokens>) {
+        let mut guard = self.auth.lock().await;
+        guard.tokens = tokens;
+    }
+
+    pub async fn sign_out(&self) -> Result<(), ApiError> {
+        let (origin, client_id, token) = {
+            let mut guard = self.auth.lock().await;
+            let token = guard.tokens.take().map(|t| t.refresh_token);
+            (guard.origin.clone(), guard.client_id.clone(), token)
+        };
+        let _ = self.store.clear_tokens();
+        if let Some(refresh_token) = token
+            && !client_id.is_empty()
+        {
+            let _ = oauth::revoke_token(&self.http, &origin, &client_id, &refresh_token).await;
+        }
+        Ok(())
+    }
+
+    /// Returns a valid access token, atomically rotating and persisting if close to expiry.
+    async fn valid_auth(&self) -> Result<(String, String, Option<Uuid>), ApiError> {
+        let mut guard = self.auth.lock().await;
+        let origin = guard.origin.trim().trim_end_matches('/').to_owned();
+        let client_id = guard.client_id.clone();
+        let channel_id = guard.channel_id;
+        let Some(tokens) = guard.tokens.as_ref() else {
+            return Err(ApiError::Unauthenticated);
+        };
+
+        if !tokens.needs_refresh() {
+            return Ok((origin, tokens.access_token.clone(), channel_id));
+        }
+
+        let refreshed =
+            oauth::refresh_tokens(&self.http, &origin, &client_id, &tokens.refresh_token).await;
+        match refreshed {
+            Ok(fresh) => {
+                self.store
+                    .save_tokens(&fresh)
+                    .map_err(|err| ApiError::TokenStore(err.to_string()))?;
+                let access = fresh.access_token.clone();
+                guard.tokens = Some(fresh);
+                Ok((origin, access, channel_id))
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    OAuthError::TokenRejected {
+                        status: 400 | 401,
+                        ..
+                    }
+                ) {
+                    guard.tokens = None;
+                    let _ = self.store.clear_tokens();
+                }
+                Err(ApiError::OAuth(err))
+            }
+        }
+    }
+
+    async fn authed_request<B, R>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R, ApiError>
+    where
+        B: Serialize + ?Sized,
+        R: for<'de> Deserialize<'de>,
+    {
+        let (origin, token, channel_id) = self.valid_auth().await?;
+        let url = format!("{origin}/api{path}");
+
+        let mut req = self.http.request(method, &url).bearer_auth(&token);
+        if let Some(id) = channel_id {
+            req = req.header("X-Channel-ID", id.to_string());
+        }
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+
+        let response = req.send().await?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ApiError::Status {
+                status: 401,
+                message: "Unauthorized — please sign in again or check OAuth scopes".to_owned(),
+            });
+        }
+        if !status.is_success() {
+            let message = response.text().await.unwrap_or_default();
+            return Err(ApiError::Status {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        Ok(response.json().await?)
+    }
+
+    pub async fn song_requests_queue(&self) -> Result<Vec<QueueItem>, ApiError> {
+        let env: DataEnvelope<Vec<QueueItem>> = self
+            .authed_request(Method::GET, "/v1/song-requests/queue", None::<&()>)
+            .await?;
+        Ok(env.data)
+    }
+
+    pub async fn song_requests_current(&self) -> Result<Option<PlaybackState>, ApiError> {
+        let resp: CurrentSongResponse = self
+            .authed_request(Method::GET, "/v1/song-requests/current", None::<&()>)
+            .await?;
+        Ok(resp.current)
+    }
+
+    pub async fn song_requests_play(&self, video_id: &str) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            video_id: &'a str,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/play",
+                Some(&Body { video_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_pause(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(Method::POST, "/v1/song-requests/pause", None::<&()>)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_skip(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(Method::POST, "/v1/song-requests/skip", None::<&()>)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_skip_unplayable(&self, video_id: &str) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            video_id: &'a str,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/skip-unplayable",
+                Some(&Body { video_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_set_volume(&self, volume: i64) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body {
+            volume: i64,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/volume",
+                Some(&Body {
+                    volume: volume.clamp(0, 100),
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_update_position(&self, position: f64) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body {
+            position: f64,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/position",
+                Some(&Body { position }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_delete(&self, video_id: &str) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::DELETE,
+                &format!("/v1/song-requests/queue/{video_id}"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_clear_queue(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(Method::DELETE, "/v1/song-requests/queue", None::<&()>)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_settings(&self) -> Result<SongRequestsSettings, ApiError> {
+        let env: DataEnvelope<SongRequestsSettings> = self
+            .authed_request(Method::GET, "/v1/song-requests/settings", None::<&()>)
+            .await?;
+        Ok(env.data)
+    }
+
+    pub async fn update_song_requests_settings(
+        &self,
+        settings: &SongRequestsSettings,
+    ) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(Method::PUT, "/v1/song-requests/settings", Some(settings))
+            .await?;
+        Ok(())
+    }
+
+    /// Public Now Playing lookup across Spotify, Last.fm, VK, and Trula for `channel_id`.
+    pub async fn now_playing(&self, channel_id: Uuid) -> Result<Option<NowPlayingTrack>, ApiError> {
+        let origin = self
+            .auth
+            .lock()
+            .await
+            .origin
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let url = format!("{origin}/api/v1/channels/{channel_id}/now-playing");
+        let response = self.http.get(&url).send().await?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let message = response.text().await.unwrap_or_default();
+            return Err(ApiError::Status { status, message });
+        }
+        let body: NowPlayingResponse = response.json().await?;
+        Ok(body.data)
+    }
+
+    /// Resolves a Twitch/Kick platform ID into an internal Twir channel UUID.
+    pub async fn resolve_channel_by_platform(
+        &self,
+        platform: &str,
+        platform_id: &str,
+    ) -> Result<Uuid, ApiError> {
+        let origin = self
+            .auth
+            .lock()
+            .await
+            .origin
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let url = format!("{origin}/api/v1/channels/by-platform/{platform}/{platform_id}");
+        let response = self.http.get(&url).send().await?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let message = response.text().await.unwrap_or_default();
+            return Err(ApiError::Status { status, message });
+        }
+        let body: ResolveChannelResponse = response.json().await?;
+        Ok(body.channel_id)
+    }
+}
