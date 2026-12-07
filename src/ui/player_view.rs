@@ -8,7 +8,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use crate::player::PlaybackStatus;
-use crate::twir_api::QueueItem;
+use crate::twir_api::{PlaybackOutput, QueueItem};
 
 use super::{SongRequestsSubTab, TwirDesktopApp, theme};
 
@@ -377,18 +377,51 @@ impl TwirDesktopApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child("Desktop audio output"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_muted())
+                                            .child("Desktop audio output"),
+                                    )
+                                    .children(self.playback_lease_hint().map(|(label, color)| {
+                                        div().text_xs().text_color(color).truncate().child(label)
+                                    })),
                             )
                             .child(
-                                Switch::new("toggle-local-audio")
-                                    .checked(self.config.local_audio_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.toggle_local_audio(*checked, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(
+                                        (self.lease_supported
+                                            && self.config.local_audio_enabled
+                                            && self.playback_lease.is_some_and(|l| {
+                                                l.output != PlaybackOutput::Desktop
+                                            }))
+                                        .then(|| {
+                                            Button::new("take-over-desktop-output")
+                                                .label("Use Desktop")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.claim_desktop_playback_output(cx);
+                                                }))
+                                        }),
+                                    )
+                                    .child(
+                                        Switch::new("toggle-local-audio")
+                                            .checked(self.config.local_audio_enabled)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.toggle_local_audio(*checked, cx);
+                                                },
+                                            )),
+                                    ),
                             ),
                     )
                     .child(

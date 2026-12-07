@@ -67,7 +67,7 @@ impl TwirDesktopApp {
                                                             this.store.save_config(&this.config);
                                                         this.discord.configure(
                                                             *checked,
-                                                            this.config.discord_app_id.clone(),
+                                                            this.config.resolved_discord_app_id(),
                                                         );
                                                         this.reconcile_discord_presence();
                                                         cx.notify();
@@ -80,19 +80,6 @@ impl TwirDesktopApp {
                                                 .text_color(theme::ink_muted())
                                                 .child(self.discord_status.label()),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::ink_muted())
-                                                .child("Discord Application ID"),
-                                        )
-                                        .child(Input::new(&self.discord_app_id_input)),
                                 )
                                 .child(
                                     div()
@@ -304,19 +291,20 @@ impl TwirDesktopApp {
                             ),
                     )
                     .child(
-                        beta_section("Velopack Auto-Updates (S3 / HTTP Feed)").child(
+                        beta_section("Velopack Auto-Updates").child(
                             div()
                                 .p_4()
                                 .flex()
                                 .flex_col()
                                 .gap_3()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::ink_muted())
-                                        .child(self.update_status.label()),
-                                )
-                                .child(Input::new(&self.update_url_input))
+                                .child(div().text_xs().text_color(theme::ink_muted()).child(
+                                    if self.config.resolved_update_feed_url().is_empty() {
+                                        "Auto-update feed is not configured in this build."
+                                            .to_owned()
+                                    } else {
+                                        self.update_status.label()
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .flex()

@@ -35,6 +35,48 @@ struct DataEnvelope<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
+pub enum PlaybackOutput {
+    Obs,
+    Dashboard,
+    Desktop,
+}
+
+impl PlaybackOutput {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Obs => "OBS overlay",
+            Self::Dashboard => "Web Dashboard",
+            Self::Desktop => "Desktop app",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PlaybackLease {
+    pub output: PlaybackOutput,
+    pub granted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaybackOutputResponse {
+    output: PlaybackOutput,
+}
+
+impl ApiError {
+    /// Returns `true` when the server does not yet expose the endpoint (HTTP 404/405).
+    pub const fn is_unsupported_endpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 404 | 405,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum SongRequestMode {
     Youtube,
     Spotify,
@@ -484,6 +526,59 @@ impl TwirClient {
             .authed_request(Method::PUT, "/v1/song-requests/settings", Some(settings))
             .await?;
         Ok(())
+    }
+
+    pub async fn song_requests_playback_output(&self) -> Result<PlaybackOutput, ApiError> {
+        let res: PlaybackOutputResponse = self
+            .authed_request(
+                Method::GET,
+                "/v1/song-requests/playback-output",
+                None::<&()>,
+            )
+            .await?;
+        Ok(res.output)
+    }
+
+    pub async fn song_requests_set_playback_output(
+        &self,
+        output: PlaybackOutput,
+    ) -> Result<PlaybackOutput, ApiError> {
+        #[derive(Serialize)]
+        struct Body {
+            output: PlaybackOutput,
+        }
+        let res: PlaybackOutputResponse = self
+            .authed_request(
+                Method::PUT,
+                "/v1/song-requests/playback-output",
+                Some(&Body { output }),
+            )
+            .await?;
+        Ok(res.output)
+    }
+
+    pub async fn song_requests_playback_lease(
+        &self,
+        output: PlaybackOutput,
+        instance_id: Uuid,
+        release: bool,
+    ) -> Result<PlaybackLease, ApiError> {
+        #[derive(Serialize)]
+        struct Body {
+            output: PlaybackOutput,
+            instance_id: Uuid,
+            release: bool,
+        }
+        self.authed_request(
+            Method::POST,
+            "/v1/song-requests/playback-lease",
+            Some(&Body {
+                output,
+                instance_id,
+                release,
+            }),
+        )
+        .await
     }
 
     /// Public Now Playing lookup across Spotify, Last.fm, VK, and Trula for `channel_id`.

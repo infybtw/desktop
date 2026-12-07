@@ -2,10 +2,12 @@
 
 mod auth_view;
 mod discord_view;
+mod hotkeys_view;
 mod player_view;
 mod sr_settings_view;
 pub mod theme;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +20,15 @@ use uuid::Uuid;
 
 use crate::config::{AppConfig, AppStore, CachedUserProfile, PresenceSource, StoredTokens};
 use crate::discord_rpc::{DiscordRpcService, DiscordRpcStatus, PresenceTrack};
+use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyService, HotkeysStatus, validate_config};
 use crate::oauth;
 use crate::player::{
     NativeAudioPlayer, PlaybackStatus, PlayerEvent, PlayerSnapshot, download_managed_ytdlp,
     list_output_devices,
 };
 use crate::twir_api::{
-    NowPlayingTrack, PlaybackState, QueueItem, SongRequestMode, SongRequestsSettings, TwirClient,
+    NowPlayingTrack, PlaybackLease, PlaybackOutput, PlaybackState, QueueItem, SongRequestMode,
+    SongRequestsSettings, TwirClient,
 };
 use crate::updater::{self, APP_VERSION, UpdateStatus};
 
@@ -32,10 +36,13 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const UI_TICK_IDLE: Duration = Duration::from_millis(250);
 const UI_TICK_VIDEO: Duration = Duration::from_millis(40);
 const POSITION_SYNC_EVERY_TICKS: u32 = 3;
+const HOTKEY_VOLUME_STEP: u8 = 5;
+const DEFAULT_RESTORE_VOLUME: u8 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     SongRequests,
+    Hotkeys,
     DiscordRpc,
     AppSettings,
 }
@@ -65,7 +72,13 @@ enum BgEvent {
         queue: Vec<QueueItem>,
         current: Option<PlaybackState>,
         now_playing: Option<NowPlayingTrack>,
+        playback_lease: Option<PlaybackLease>,
+        lease_supported: bool,
         error: Option<String>,
+    },
+    PlaybackLeaseUpdated {
+        lease: Option<PlaybackLease>,
+        supported: bool,
     },
     SrSettingsLoaded(Box<SongRequestsSettings>),
     SrSettingsSaved(Result<(), String>),
@@ -85,6 +98,7 @@ pub struct TwirDesktopApp {
     pub(crate) api: TwirClient,
     pub(crate) audio: NativeAudioPlayer,
     pub(crate) discord: DiscordRpcService,
+    pub(crate) hotkeys: HotkeyService,
     bg_tx: mpsc::UnboundedSender<BgEvent>,
 
     pub(crate) active_tab: NavTab,
@@ -107,9 +121,16 @@ pub struct TwirDesktopApp {
     pub(crate) seek_dragging_ratio: Option<f32>,
     last_seek_slider_val: i32,
     ignore_seek_events: bool,
+    last_nonzero_volume: u8,
+    volume_slider_dirty: bool,
+    ignore_volume_events: bool,
+    pub(crate) hotkey_validation_errors: HashMap<HotkeyAction, String>,
 
     pub(crate) queue: Vec<QueueItem>,
     pub(crate) remote_playback: Option<PlaybackState>,
+    pub(crate) playback_instance_id: Uuid,
+    pub(crate) playback_lease: Option<PlaybackLease>,
+    pub(crate) lease_supported: bool,
     pub(crate) now_playing: Option<NowPlayingTrack>,
     pub(crate) sr_settings: Option<SongRequestsSettings>,
     pub(crate) sr_settings_saving: bool,
@@ -128,13 +149,12 @@ pub struct TwirDesktopApp {
     // Reusable GPUI component states
     pub(crate) origin_input: Entity<InputState>,
     pub(crate) client_id_input: Entity<InputState>,
-    pub(crate) discord_app_id_input: Entity<InputState>,
     pub(crate) channel_id_input: Entity<InputState>,
     pub(crate) platform_id_input: Entity<InputState>,
     pub(crate) ytdlp_path_input: Entity<InputState>,
-    pub(crate) update_url_input: Entity<InputState>,
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) seek_slider: Entity<SliderState>,
+    hotkey_inputs: [Entity<InputState>; 6],
 
     // SR settings numeric inputs
     pub(crate) sr_max_requests_input: Entity<InputState>,
@@ -184,7 +204,8 @@ impl TwirDesktopApp {
         );
         let output_devices = list_output_devices();
         let discord =
-            DiscordRpcService::spawn(config.discord_rpc_enabled, config.discord_app_id.clone());
+            DiscordRpcService::spawn(config.discord_rpc_enabled, config.resolved_discord_app_id());
+        let (hotkeys, mut hotkey_rx) = HotkeyService::start(&config.hotkeys);
 
         let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
 
@@ -221,11 +242,6 @@ impl TwirDesktopApp {
                 .placeholder("Public OAuth Client ID from Twir -> Applications")
                 .default_value(config.oauth_client_id.clone())
         });
-        let discord_app_id_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Discord Application ID")
-                .default_value(config.discord_app_id.clone())
-        });
         let channel_id_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional Twir Channel UUID (auto-filled when userinfo is available)")
@@ -244,11 +260,6 @@ impl TwirDesktopApp {
                 .placeholder("Leave empty to auto-detect yt-dlp")
                 .default_value(config.ytdlp_path.clone())
         });
-        let update_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://your-bucket.s3.amazonaws.com/twir-desktop/")
-                .default_value(config.update_feed_url.clone())
-        });
 
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -264,6 +275,14 @@ impl TwirDesktopApp {
                 .step(1.0)
                 .default_value(0.0)
         });
+        let hotkey_inputs = HotkeyAction::ALL.map(|action| {
+            let value = config.hotkeys.binding(action).to_owned();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(action.placeholder())
+                    .default_value(value)
+            })
+        });
 
         let sr_max_requests_input = cx.new(|cx| InputState::new(window, cx).default_value("100"));
         let sr_skip_votes_input = cx.new(|cx| InputState::new(window, cx).default_value("3"));
@@ -276,6 +295,9 @@ impl TwirDesktopApp {
         let sr_song_min_views_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
 
         let volume_sub = cx.subscribe(&volume_slider, |this, _, event: &SliderEvent, cx| {
+            if this.ignore_volume_events {
+                return;
+            }
             if let SliderEvent::Change(val) = event {
                 let vol = val.start().round().clamp(0.0, 100.0) as u8;
                 this.on_volume_changed(vol, cx);
@@ -347,8 +369,27 @@ impl TwirDesktopApp {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            while let Some(action) = hotkey_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        app.handle_hotkey_action(action, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let audio_snapshot = audio.snapshot();
         let discord_status = discord.status();
+        let last_nonzero_volume = if config.volume > 0 {
+            config.volume
+        } else {
+            DEFAULT_RESTORE_VOLUME
+        };
         let auth_show_advanced = config.oauth_client_id.trim().is_empty();
         let logo_image = Arc::new(Image::from_bytes(
             ImageFormat::Svg,
@@ -362,6 +403,7 @@ impl TwirDesktopApp {
             api,
             audio,
             discord,
+            hotkeys,
             bg_tx,
             active_tab: NavTab::SongRequests,
             sr_sub_tab: SongRequestsSubTab::Playback,
@@ -381,8 +423,15 @@ impl TwirDesktopApp {
             seek_dragging_ratio: None,
             last_seek_slider_val: 0,
             ignore_seek_events: false,
+            last_nonzero_volume,
+            volume_slider_dirty: false,
+            ignore_volume_events: false,
+            hotkey_validation_errors: HashMap::new(),
             queue: Vec::new(),
             remote_playback: None,
+            playback_instance_id: Uuid::new_v4(),
+            playback_lease: None,
+            lease_supported: true,
             now_playing: None,
             sr_settings: None,
             sr_settings_saving: false,
@@ -398,13 +447,12 @@ impl TwirDesktopApp {
             position_sync_counter: 0,
             origin_input,
             client_id_input,
-            discord_app_id_input,
             channel_id_input,
             platform_id_input,
             ytdlp_path_input,
-            update_url_input,
             volume_slider,
             seek_slider,
+            hotkey_inputs,
             sr_max_requests_input,
             sr_skip_votes_input,
             sr_user_max_input,
@@ -460,6 +508,7 @@ impl TwirDesktopApp {
                 let _ = self.store.save_config(&self.config);
                 self.queue.clear();
                 self.remote_playback = None;
+                self.playback_lease = None;
                 self.sr_settings = None;
                 self.audio.stop();
                 self.discord.set_track(None);
@@ -506,11 +555,19 @@ impl TwirDesktopApp {
                 queue,
                 current,
                 now_playing,
+                playback_lease,
+                lease_supported,
                 error,
             } => {
                 self.queue = queue;
                 self.remote_playback = current;
                 self.now_playing = now_playing;
+                self.lease_supported = lease_supported;
+                if lease_supported {
+                    self.playback_lease = playback_lease;
+                } else {
+                    self.playback_lease = None;
+                }
                 if let Some(err) = error {
                     self.banner_error = Some(err);
                 } else {
@@ -520,6 +577,11 @@ impl TwirDesktopApp {
                 self.reconcile_local_audio();
                 self.prefetch_upcoming_track();
                 self.reconcile_discord_presence();
+            }
+            BgEvent::PlaybackLeaseUpdated { lease, supported } => {
+                self.lease_supported = supported;
+                self.playback_lease = if supported { lease } else { None };
+                self.reconcile_local_audio();
             }
             BgEvent::SrSettingsLoaded(settings) => {
                 self.sr_settings = Some(*settings);
@@ -599,7 +661,7 @@ impl TwirDesktopApp {
     }
 
     fn prefetch_upcoming_track(&self) {
-        if !self.config.local_audio_enabled {
+        if !self.config.local_audio_enabled || !self.has_desktop_playback_lease() {
             return;
         }
         let current_vid = self
@@ -631,7 +693,7 @@ impl TwirDesktopApp {
         if let Some(remote) = self.remote_playback.as_mut() {
             remote.position = clamped;
         }
-        if self.config.local_audio_enabled {
+        if self.config.local_audio_enabled && self.has_desktop_playback_lease() {
             self.audio.seek(clamped);
         }
         if self.signed_in {
@@ -641,6 +703,19 @@ impl TwirDesktopApp {
             });
         }
         cx.notify();
+    }
+
+    fn sync_volume_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.volume_slider_dirty {
+            return;
+        }
+        self.volume_slider_dirty = false;
+        let vol = f32::from(self.config.volume);
+        self.ignore_volume_events = true;
+        self.volume_slider.update(cx, |slider, cx| {
+            slider.set_value(vol, window, cx);
+        });
+        self.ignore_volume_events = false;
     }
 
     fn sync_seek_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -765,6 +840,9 @@ impl TwirDesktopApp {
         let signed_in = self.signed_in;
         let channel_id = self.config.channel_id;
         let source = self.config.presence_source;
+        let local_audio_enabled = self.config.local_audio_enabled;
+        let instance_id = self.playback_instance_id;
+        let lease_supported = self.lease_supported;
         let api = self.api.clone();
         let tx = self.bg_tx.clone();
 
@@ -774,7 +852,8 @@ impl TwirDesktopApp {
 
         self.rt.spawn(async move {
             let mut error = None;
-            let (queue, current) = if signed_in {
+            let mut next_lease_supported = lease_supported;
+            let (queue, current, playback_lease) = if signed_in {
                 let q = match api.song_requests_queue().await {
                     Ok(items) => items,
                     Err(err) => {
@@ -791,9 +870,42 @@ impl TwirDesktopApp {
                         None
                     }
                 };
-                (q, c)
+                let lease = if next_lease_supported {
+                    if local_audio_enabled {
+                        match api
+                            .song_requests_playback_lease(
+                                PlaybackOutput::Desktop,
+                                instance_id,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(lease) => Some(lease),
+                            Err(err) if err.is_unsupported_endpoint() => {
+                                next_lease_supported = false;
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        match api.song_requests_playback_output().await {
+                            Ok(output) => Some(PlaybackLease {
+                                output,
+                                granted: false,
+                            }),
+                            Err(err) if err.is_unsupported_endpoint() => {
+                                next_lease_supported = false;
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                } else {
+                    None
+                };
+                (q, c, lease)
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, None)
             };
 
             let should_fetch_np = channel_id.is_some()
@@ -808,9 +920,46 @@ impl TwirDesktopApp {
                 queue,
                 current,
                 now_playing,
+                playback_lease,
+                lease_supported: next_lease_supported,
                 error,
             });
         });
+    }
+
+    pub(crate) fn has_desktop_playback_lease(&self) -> bool {
+        if !self.lease_supported {
+            return true;
+        }
+        self.playback_lease
+            .is_some_and(|lease| lease.output == PlaybackOutput::Desktop && lease.granted)
+    }
+
+    pub(crate) fn playback_lease_hint(&self) -> Option<(String, Hsla)> {
+        if !self.signed_in || !self.lease_supported {
+            return None;
+        }
+        let lease = self.playback_lease?;
+        if !self.config.local_audio_enabled {
+            return Some((
+                format!("Twir output: {}", lease.output.label()),
+                theme::ink_muted(),
+            ));
+        }
+        match (lease.output, lease.granted) {
+            (PlaybackOutput::Desktop, true) => Some((
+                "Exclusive Desktop lease active".to_owned(),
+                theme::status_success_text(),
+            )),
+            (PlaybackOutput::Desktop, false) => Some((
+                "Waiting for previous player to stop...".to_owned(),
+                theme::status_warning_text(),
+            )),
+            (other, _) => Some((
+                format!("Active output: {} (muted here)", other.label()),
+                theme::status_warning_text(),
+            )),
+        }
     }
 
     fn reconcile_local_audio(&mut self) {
@@ -819,7 +968,10 @@ impl TwirDesktopApp {
             .as_ref()
             .is_none_or(|s| s.mode == SongRequestMode::Youtube);
 
-        if !self.config.local_audio_enabled || !is_youtube_mode {
+        if !self.config.local_audio_enabled
+            || !is_youtube_mode
+            || !self.has_desktop_playback_lease()
+        {
             if self.audio_snapshot.status != PlaybackStatus::Idle {
                 self.audio.stop();
             }
@@ -994,7 +1146,14 @@ impl TwirDesktopApp {
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let tx = self.bg_tx.clone();
+        let instance_id = self.playback_instance_id;
+        let should_release = self.signed_in && self.lease_supported;
         self.rt.spawn(async move {
+            if should_release {
+                let _ = api
+                    .song_requests_playback_lease(PlaybackOutput::Desktop, instance_id, true)
+                    .await;
+            }
             let _ = api.sign_out().await;
             let _ = tx.send(BgEvent::SignedOut);
         });
@@ -1040,6 +1199,9 @@ impl TwirDesktopApp {
         if self.config.volume == volume {
             return;
         }
+        if volume > 0 {
+            self.last_nonzero_volume = volume;
+        }
         self.config.volume = volume;
         self.audio.set_volume(volume);
         let _ = self.store.save_config(&self.config);
@@ -1052,11 +1214,253 @@ impl TwirDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn handle_hotkey_action(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        match action {
+            HotkeyAction::PlayPause => {
+                if !self.signed_in {
+                    return;
+                }
+                let is_playing = self.remote_playback.as_ref().is_some_and(|p| p.is_playing);
+                if is_playing {
+                    if let Some(remote) = self.remote_playback.as_mut() {
+                        remote.is_playing = false;
+                    }
+                    self.pause_playback();
+                    cx.notify();
+                } else if let Some(vid) = self
+                    .remote_playback
+                    .as_ref()
+                    .map(|p| p.video_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| self.queue.first().map(|q| q.id.clone()))
+                {
+                    if let Some(remote) = self.remote_playback.as_mut()
+                        && remote.video_id == vid
+                    {
+                        remote.is_playing = true;
+                    }
+                    self.play_video(vid);
+                    cx.notify();
+                }
+            }
+            HotkeyAction::Skip => {
+                if !self.signed_in {
+                    return;
+                }
+                self.skip_track();
+                cx.notify();
+            }
+            HotkeyAction::VolumeUp => {
+                let next = self
+                    .config
+                    .volume
+                    .saturating_add(HOTKEY_VOLUME_STEP)
+                    .min(100);
+                self.volume_slider_dirty = true;
+                self.on_volume_changed(next, cx);
+            }
+            HotkeyAction::VolumeDown => {
+                let next = self.config.volume.saturating_sub(HOTKEY_VOLUME_STEP);
+                self.volume_slider_dirty = true;
+                self.on_volume_changed(next, cx);
+            }
+            HotkeyAction::MuteToggle => {
+                let next = if self.config.volume > 0 {
+                    self.last_nonzero_volume = self.config.volume;
+                    0
+                } else {
+                    self.last_nonzero_volume.clamp(1, 100)
+                };
+                self.volume_slider_dirty = true;
+                self.on_volume_changed(next, cx);
+            }
+            HotkeyAction::ToggleRequests => {
+                if !self.signed_in {
+                    return;
+                }
+                if let Some(settings) = &self.sr_settings {
+                    let next_enabled = !settings.enabled;
+                    self.toggle_accept_requests(next_enabled, cx);
+                } else {
+                    self.fetch_sr_settings();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn hotkey_input(&self, action: HotkeyAction) -> &Entity<InputState> {
+        &self.hotkey_inputs[action.index()]
+    }
+
+    pub(crate) fn toggle_hotkeys_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.hotkeys.enabled = enabled;
+        self.hotkey_validation_errors.clear();
+        if let Err(err) = self.store.save_config(&self.config) {
+            self.banner_error = Some(format!("Failed to save config: {err}"));
+            cx.notify();
+            return;
+        }
+        let status = self.hotkeys.apply_config(&self.config.hotkeys);
+        self.banner_error = None;
+        self.banner_info = Some(format!("Global hotkeys: {}", status.label()));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_hotkey_input(
+        &mut self,
+        action: HotkeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hotkey_inputs[action.index()].update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        self.hotkey_validation_errors.remove(&action);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_hotkeys_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = HotkeyConfig {
+            enabled: self.config.hotkeys.enabled,
+            ..HotkeyConfig::default()
+        };
+        for action in HotkeyAction::ALL {
+            let value = defaults.binding(action).to_owned();
+            self.hotkey_inputs[action.index()].update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
+        self.hotkey_validation_errors.clear();
+        self.config.hotkeys = defaults;
+        if let Err(err) = self.store.save_config(&self.config) {
+            self.banner_error = Some(format!("Failed to save config: {err}"));
+            cx.notify();
+            return;
+        }
+        let status = self.hotkeys.apply_config(&self.config.hotkeys);
+        self.banner_error = None;
+        self.banner_info = Some(format!("Reset hotkeys to defaults ({}).", status.label()));
+        cx.notify();
+    }
+
+    pub(crate) fn save_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let mut next = HotkeyConfig {
+            enabled: self.config.hotkeys.enabled,
+            ..HotkeyConfig::default()
+        };
+        for action in HotkeyAction::ALL {
+            let raw = self.hotkey_inputs[action.index()]
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
+            next.set_binding(action, raw);
+        }
+
+        if let Err(errors) = validate_config(&next) {
+            let count = errors.len();
+            self.hotkey_validation_errors = errors;
+            self.banner_info = None;
+            self.banner_error = Some(format!(
+                "Could not save hotkeys: fix {count} invalid or duplicate shortcut(s) below."
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.hotkey_validation_errors.clear();
+        self.config.hotkeys = next;
+        if let Err(err) = self.store.save_config(&self.config) {
+            self.banner_error = Some(format!("Failed to save config: {err}"));
+            cx.notify();
+            return;
+        }
+
+        let status = self.hotkeys.apply_config(&self.config.hotkeys);
+        let reg_errors = self.hotkeys.binding_errors().len();
+        if reg_errors > 0 {
+            self.banner_info = None;
+            self.banner_error = Some(format!(
+                "Hotkeys saved, but {reg_errors} binding(s) could not be registered by the OS."
+            ));
+        } else {
+            self.banner_error = None;
+            self.banner_info = Some(match &status {
+                HotkeysStatus::Disabled => "Hotkeys saved (currently disabled).".to_owned(),
+                HotkeysStatus::Active(n) => format!("Hotkeys saved — {n} shortcut(s) active."),
+                HotkeysStatus::Unavailable(reason) => {
+                    format!("Hotkeys saved, but unavailable in this session: {reason}")
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn claim_desktop_playback_output(&mut self, cx: &mut Context<Self>) {
+        if !self.signed_in {
+            return;
+        }
+        self.config.local_audio_enabled = true;
+        let _ = self.store.save_config(&self.config);
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        let instance_id = self.playback_instance_id;
+        self.rt.spawn(async move {
+            match api
+                .song_requests_set_playback_output(PlaybackOutput::Desktop)
+                .await
+            {
+                Ok(_) => {
+                    let lease = api
+                        .song_requests_playback_lease(PlaybackOutput::Desktop, instance_id, false)
+                        .await
+                        .ok();
+                    let _ = tx.send(BgEvent::PlaybackLeaseUpdated {
+                        lease,
+                        supported: true,
+                    });
+                }
+                Err(err) if err.is_unsupported_endpoint() => {
+                    let _ = tx.send(BgEvent::PlaybackLeaseUpdated {
+                        lease: None,
+                        supported: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BgEvent::ActionError(format!(
+                        "Could not switch playback output to Desktop: {err}"
+                    )));
+                }
+            }
+        });
+        cx.notify();
+    }
+
     pub(crate) fn toggle_local_audio(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.local_audio_enabled = enabled;
         let _ = self.store.save_config(&self.config);
         if !enabled {
             self.audio.stop();
+            self.last_synced_video_id = None;
+            self.last_synced_playing = false;
+            if self.signed_in && self.lease_supported {
+                let api = self.api.clone();
+                let tx = self.bg_tx.clone();
+                let instance_id = self.playback_instance_id;
+                self.rt.spawn(async move {
+                    if let Ok(lease) = api
+                        .song_requests_playback_lease(PlaybackOutput::Desktop, instance_id, true)
+                        .await
+                    {
+                        let _ = tx.send(BgEvent::PlaybackLeaseUpdated {
+                            lease: Some(lease),
+                            supported: true,
+                        });
+                    }
+                });
+            }
+        } else if self.signed_in && self.lease_supported {
+            self.claim_desktop_playback_output(cx);
         } else {
             self.reconcile_local_audio();
         }
@@ -1116,10 +1520,8 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn save_discord_and_app_settings(&mut self, cx: &mut Context<Self>) {
-        let app_id = self.discord_app_id_input.read(cx).value().trim().to_owned();
         let raw_channel = self.channel_id_input.read(cx).value().trim().to_owned();
         let ytdlp_path = self.ytdlp_path_input.read(cx).value().trim().to_owned();
-        let update_url = self.update_url_input.read(cx).value().trim().to_owned();
 
         let channel_id = if raw_channel.is_empty() {
             None
@@ -1134,10 +1536,8 @@ impl TwirDesktopApp {
             }
         };
 
-        self.config.discord_app_id = app_id.clone();
         self.config.channel_id = channel_id;
         self.config.ytdlp_path = ytdlp_path.clone();
-        self.config.update_feed_url = update_url;
         self.config.apply_compiled_defaults();
 
         if let Err(err) = self.store.save_config(&self.config) {
@@ -1148,7 +1548,7 @@ impl TwirDesktopApp {
 
         self.discord.configure(
             self.config.discord_rpc_enabled,
-            self.config.discord_app_id.clone(),
+            self.config.resolved_discord_app_id(),
         );
         self.audio.set_ytdlp_override(ytdlp_path);
 
@@ -1214,9 +1614,14 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn check_velopack_updates(&mut self, cx: &mut Context<Self>) {
-        let url = self.update_url_input.read(cx).value().trim().to_owned();
-        self.config.update_feed_url = url.clone();
-        let _ = self.store.save_config(&self.config);
+        let url = self.config.resolved_update_feed_url();
+        if url.is_empty() {
+            self.update_status = UpdateStatus::Error(
+                "Auto-update feed URL is not configured in this build.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         self.update_status = UpdateStatus::Checking;
         let tx = self.bg_tx.clone();
         cx.notify();
@@ -1228,7 +1633,14 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn apply_velopack_update(&mut self, cx: &mut Context<Self>) {
-        let url = self.config.update_feed_url.clone();
+        let url = self.config.resolved_update_feed_url();
+        if url.is_empty() {
+            self.update_status = UpdateStatus::Error(
+                "Auto-update feed URL is not configured in this build.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         self.update_status = UpdateStatus::Downloading;
         let tx = self.bg_tx.clone();
         cx.notify();
@@ -1352,6 +1764,8 @@ impl TwirDesktopApp {
         };
 
         let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
+        let hotkeys_status = self.hotkeys.status();
+        let hotkeys_ok = hotkeys_status.is_active();
         let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
         let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
 
@@ -1427,6 +1841,7 @@ impl TwirDesktopApp {
                                     .child("Workspace"),
                             )
                             .child(nav_item("nav-sr", "Song Requests", NavTab::SongRequests))
+                            .child(nav_item("nav-hotkeys", "Hotkeys", NavTab::Hotkeys))
                             .child(nav_item("nav-discord", "Discord RPC", NavTab::DiscordRpc))
                             .child(nav_item("nav-app", "App & Updates", NavTab::AppSettings)),
                     ),
@@ -1451,6 +1866,11 @@ impl TwirDesktopApp {
                             "Off"
                         },
                         discord_ok,
+                    ))
+                    .child(sidebar_status_row(
+                        "Hotkeys",
+                        &hotkeys_status.short_label(),
+                        hotkeys_ok,
                     ))
                     .child(sidebar_status_row(
                         "Media engine",
@@ -1727,6 +2147,7 @@ impl Render for TwirDesktopApp {
             let _ = window.drop_image(old);
         }
         self.sync_sr_inputs_if_dirty(window, cx);
+        self.sync_volume_slider(window, cx);
         self.sync_seek_slider(window, cx);
 
         if !self.signed_in && self.active_tab == NavTab::SongRequests {
@@ -1751,6 +2172,7 @@ impl Render for TwirDesktopApp {
 
         let page: AnyElement = match self.active_tab {
             NavTab::SongRequests => self.render_song_requests_page(cx).into_any_element(),
+            NavTab::Hotkeys => self.render_hotkeys_view(cx).into_any_element(),
             NavTab::DiscordRpc => self.render_discord_view(cx).into_any_element(),
             NavTab::AppSettings => self.render_app_settings_view(cx).into_any_element(),
         };

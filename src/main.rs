@@ -2,6 +2,7 @@
 
 mod config;
 mod discord_rpc;
+mod hotkeys;
 mod oauth;
 mod player;
 mod twir_api;

@@ -9,6 +9,8 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::hotkeys::HotkeyConfig;
+
 /// Default Twir base URL. Can be overridden via `.env` / `TWIR_ORIGIN` or in Settings.
 pub const DEFAULT_TWIR_ORIGIN: &str = "https://twir.app";
 
@@ -112,6 +114,9 @@ pub struct AppConfig {
     pub presence_source: PresenceSource,
     /// Optional Velopack HTTP/S3 update feed URL.
     pub update_feed_url: String,
+    /// Global desktop hotkeys configuration.
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppConfig {
@@ -135,11 +140,22 @@ impl Default for AppConfig {
             presence_source: PresenceSource::Auto,
             update_feed_url: env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
                 .unwrap_or_default(),
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Returns the build-time or runtime-env Discord Application ID (not user-editable).
+    pub fn resolved_discord_app_id(&self) -> String {
+        env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID).unwrap_or_default()
+    }
+
+    /// Returns the build-time or runtime-env Velopack update feed URL (not user-editable).
+    pub fn resolved_update_feed_url(&self) -> String {
+        env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL).unwrap_or_default()
+    }
+
     /// Fills any empty connection/app IDs from runtime env or build-time `.env` defaults.
     pub fn apply_compiled_defaults(&mut self) {
         if self.twir_origin.trim().is_empty() {
@@ -151,16 +167,8 @@ impl AppConfig {
         {
             self.oauth_client_id = id;
         }
-        if self.discord_app_id.trim().is_empty()
-            && let Some(id) = env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID)
-        {
-            self.discord_app_id = id;
-        }
-        if self.update_feed_url.trim().is_empty()
-            && let Some(url) = env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
-        {
-            self.update_feed_url = url;
-        }
+        self.discord_app_id = self.resolved_discord_app_id();
+        self.update_feed_url = self.resolved_update_feed_url();
     }
     /// Returns the normalized Twir origin without a trailing slash.
     pub fn normalized_origin(&self) -> String {
@@ -354,13 +362,21 @@ mod tests {
             oauth_client_id: "client-123".to_owned(),
             discord_app_id: "1234567890".to_owned(),
             volume: 75,
+            hotkeys: HotkeyConfig {
+                play_pause: "MediaPlayPause".to_owned(),
+                ..HotkeyConfig::default()
+            },
             ..AppConfig::default()
         };
         store.save_config(&cfg)?;
         let loaded = store.load_config();
         assert_eq!(loaded.oauth_client_id, "client-123");
-        assert_eq!(loaded.discord_app_id, "1234567890");
+        // Discord App ID and Update Feed URL always come from build-time / env configuration.
+        assert_eq!(loaded.discord_app_id, loaded.resolved_discord_app_id());
+        assert_eq!(loaded.update_feed_url, loaded.resolved_update_feed_url());
         assert_eq!(loaded.volume, 75);
+        assert_eq!(loaded.hotkeys.play_pause, "MediaPlayPause");
+        assert!(loaded.hotkeys.enabled);
 
         let tokens = StoredTokens {
             access_token: "at_secret".to_owned(),
