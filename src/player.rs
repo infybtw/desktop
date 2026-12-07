@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 use stream_download::process::{ProcessStream, ProcessStreamParams, YtDlpCommand};
 use stream_download::storage::temp::TempStorageProvider;
 use stream_download::{Settings as StreamSettings, StreamDownload};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -461,6 +461,7 @@ async fn run_control_loop(
                 let use_video = video_enabled;
                 let cached = cached_media_path(&cache_dir, &video_id);
                 let cached_file = cached.is_file().then_some(cached);
+                let cache_dir_clone = cache_dir.clone();
 
                 active_task = Some(tokio::spawn(async move {
                     let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
@@ -469,6 +470,7 @@ async fn run_control_loop(
                             &ffmpeg_path,
                             &video_id,
                             cached_file.as_deref(),
+                            &cache_dir_clone,
                             start_position_secs,
                             vol_f32,
                             clock,
@@ -542,6 +544,12 @@ async fn run_control_loop(
                     let use_video = video_enabled;
                     let cached = cached_media_path(&cache_dir, &vid);
                     let cached_file = cached.is_file().then_some(cached);
+                    let cache_dir_clone = cache_dir.clone();
+                    snapshot_tx.send_modify(|snap| {
+                        snap.video_id = Some(vid.clone());
+                        snap.status = PlaybackStatus::Loading(vid.clone());
+                        snap.position_secs = secs.max(0.0);
+                    });
                     active_task = Some(tokio::spawn(async move {
                         let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
                             run_ffmpeg_av_pipeline(
@@ -549,6 +557,7 @@ async fn run_control_loop(
                                 &ffmpeg_path,
                                 &vid,
                                 cached_file.as_deref(),
+                                &cache_dir_clone,
                                 secs,
                                 vol_f32,
                                 clock,
@@ -612,12 +621,16 @@ async fn run_control_loop(
 /// Streams `yt-dlp` → `ffmpeg` (or reads directly from a prefetched cache file for instant start),
 /// outputting buffered 48 kHz stereo PCM audio over loopback TCP and 480×270 24fps BGRA video
 /// frames over stdout, paced by the master audio clock.
+///
+/// When streaming an uncached full track (`start_position_secs <= 1.0`), bytes are simultaneously
+/// teed into `cache_dir/{video_id}.mp4` so all subsequent seeks and replays start in <30 ms.
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_av_pipeline(
     ytdlp_path: &Path,
     ffmpeg_path: &Path,
     video_id: &str,
     cached_file: Option<&Path>,
+    cache_dir: &Path,
     start_position_secs: f64,
     volume: f32,
     clock: Arc<PlaybackClock>,
@@ -629,14 +642,6 @@ async fn run_ffmpeg_av_pipeline(
         .context("bind local audio loopback")?;
     let audio_port = audio_listener.local_addr()?.port();
 
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let scale_filter = format!(
         "scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=decrease,\
          pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=0x111111,fps={VIDEO_FPS}"
@@ -647,17 +652,17 @@ async fn run_ffmpeg_av_pipeline(
     ff_cmd.args(["-hide_banner", "-loglevel", "error"]);
 
     let seek_arg = (start_position_secs > 1.0).then(|| format!("{start_position_secs:.2}"));
+    let mut yt_child_opt: Option<tokio::process::Child> = None;
 
-    let _yt_guard = if let Some(file_path) = cached_file {
-        // Fast keyframe input seek when reading from a local cached file.
+    if let Some(file_path) = cached_file {
+        // Fast keyframe input seek when reading from a local cached file (<30 ms).
         if let Some(ss) = &seek_arg {
             ff_cmd.args(["-ss", ss]);
         }
         ff_cmd.arg("-i").arg(file_path);
-        None
     } else {
         let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let mut yt_cmd = std::process::Command::new(ytdlp_path);
+        let mut yt_cmd = Command::new(ytdlp_path);
         yt_cmd.args([
             "--no-playlist",
             "--quiet",
@@ -676,19 +681,24 @@ async fn run_ffmpeg_av_pipeline(
             ]);
             yt_cmd.arg(ffmpeg_path);
         }
+        if let Some(deno) = locate_bundled_deno() {
+            yt_cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+        }
         yt_cmd
             .args(["-o", "-", &youtube_url])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        attach_bundled_deno_arg(&mut yt_cmd);
-        hide_windows_console(&mut yt_cmd);
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            yt_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-        let mut yt_child = yt_cmd.spawn().context("spawn yt-dlp")?;
-        let yt_stdout = yt_child.stdout.take().context("missing yt-dlp stdout")?;
-        ff_cmd.args(["-i", "pipe:0"]);
-        ff_cmd.stdin(Stdio::from(yt_stdout));
-        Some(ChildGuard(yt_child))
-    };
+        let yt_child = yt_cmd.spawn().context("spawn yt-dlp")?;
+        yt_child_opt = Some(yt_child);
+        ff_cmd.args(["-i", "pipe:0"]).stdin(Stdio::piped());
+    }
 
     // Output 1: 48 kHz stereo f32le PCM audio over local TCP loopback.
     ff_cmd.args([
@@ -727,6 +737,91 @@ async fn run_ffmpeg_av_pipeline(
 
     let mut ff_child = ff_cmd.spawn().context("spawn ffmpeg")?;
     let mut ff_stdout = ff_child.stdout.take().context("missing ffmpeg stdout")?;
+
+    // If streaming from yt-dlp, pump yt-dlp stdout -> ffmpeg stdin (and tee full tracks to disk cache).
+    let tee_task = if let Some(mut yt_child) = yt_child_opt {
+        let mut yt_stdout = yt_child.stdout.take().context("missing yt-dlp stdout")?;
+        let mut yt_stderr = yt_child.stderr.take();
+        let mut ff_stdin = ff_child.stdin.take().context("missing ffmpeg stdin")?;
+        let vid_log = video_id.to_owned();
+        let should_cache = start_position_secs <= 1.0;
+        let cache_dir_owned = cache_dir.to_path_buf();
+        let tee_clock = Arc::clone(&clock);
+
+        if let Some(mut err_pipe) = yt_stderr.take() {
+            let vid_err = video_id.to_owned();
+            tokio::spawn(async move {
+                let mut err_buf = String::new();
+                let _ = err_pipe.read_to_string(&mut err_buf).await;
+                let trimmed = err_buf.trim();
+                if !trimmed.is_empty() {
+                    tracing::warn!(video_id = %vid_err, yt_dlp_stderr = %trimmed, "yt-dlp diagnostic");
+                }
+            });
+        }
+
+        Some(tokio::spawn(async move {
+            let mut cache_file: Option<(PathBuf, tokio::fs::File)> = if should_cache {
+                let _ = std::fs::create_dir_all(&cache_dir_owned);
+                let tmp = cache_dir_owned.join(format!(
+                    ".{}.{}.tee.mp4",
+                    sanitize_video_id(&vid_log),
+                    uuid::Uuid::new_v4()
+                ));
+                tokio::fs::File::create(&tmp).await.ok().map(|f| (tmp, f))
+            } else {
+                None
+            };
+
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total_bytes: usize = 0;
+            let mut completed_cleanly = false;
+
+            loop {
+                if tee_clock.is_cancelled() {
+                    break;
+                }
+                match yt_stdout.read(&mut buf).await {
+                    Ok(0) => {
+                        completed_cleanly = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        total_bytes += n;
+                        if let Some((_, file)) = cache_file.as_mut() {
+                            let _ = file.write_all(&buf[..n]).await;
+                        }
+                        if ff_stdin.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = ff_stdin.shutdown().await;
+            let yt_ok = yt_child.wait().await.is_ok_and(|s| s.success());
+
+            if let Some((tmp_path, mut file)) = cache_file {
+                if completed_cleanly && yt_ok && total_bytes > 32 * 1024 {
+                    let _ = file.flush().await;
+                    drop(file);
+                    let final_path = cached_media_path(&cache_dir_owned, &vid_log);
+                    if !final_path.exists() && std::fs::rename(&tmp_path, &final_path).is_ok() {
+                        prune_media_cache(&cache_dir_owned);
+                        tracing::info!(video_id = %vid_log, bytes = total_bytes, "cached played track for instant seek/replay");
+                    } else {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                } else {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     if let Some(mut ff_stderr) = ff_child.stderr.take() {
         let vid_log = video_id.to_owned();
         tokio::spawn(async move {
@@ -862,6 +957,9 @@ async fn run_ffmpeg_av_pipeline(
 
     let audio_res = audio_task.await.context("audio task panicked")?;
     let _ = video_task.await;
+    if let Some(tee) = tee_task {
+        let _ = tee.await;
+    }
     let status = ff_child.wait().await;
     audio_res?;
     if let Ok(exit) = status
@@ -1159,16 +1257,6 @@ fn run_audio_thread(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn hide_windows_console(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn hide_windows_console(_cmd: &mut std::process::Command) {}
-
 /// Lists available OS audio output device names for the Player device selector.
 pub fn list_output_devices() -> Vec<String> {
     let host = rodio::cpal::default_host();
@@ -1205,12 +1293,15 @@ fn open_output_sink(preferred_name: Option<&str>) -> Result<rodio::MixerDeviceSi
     DeviceSinkBuilder::open_default_sink().map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-fn cached_media_path(cache_dir: &Path, video_id: &str) -> PathBuf {
-    let safe_id: String = video_id
+fn sanitize_video_id(video_id: &str) -> String {
+    video_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    cache_dir.join(format!("{safe_id}.mp4"))
+        .collect()
+}
+
+fn cached_media_path(cache_dir: &Path, video_id: &str) -> PathBuf {
+    cache_dir.join(format!("{}.mp4", sanitize_video_id(video_id)))
 }
 
 async fn prefetch_to_cache(ytdlp_path: &Path, cache_dir: &Path, video_id: &str) -> Result<()> {
@@ -1366,12 +1457,6 @@ fn locate_bundled_deno() -> Option<PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
-fn attach_bundled_deno_arg(cmd: &mut std::process::Command) {
-    if let Some(deno) = locate_bundled_deno() {
-        cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
-    }
-}
-
 /// Downloads the official standalone `yt-dlp` release binary into `bin_dir`.
 pub async fn download_managed_ytdlp(http: &reqwest::Client, bin_dir: &Path) -> Result<PathBuf> {
     let (asset, target_name) = if cfg!(target_os = "windows") {
@@ -1454,6 +1539,7 @@ mod tests {
                 &ffmpeg,
                 "r6L-GUOAhGo",
                 None,
+                Path::new("/tmp/twir-desktop-test-cache"),
                 104.0,
                 0.5,
                 clock_clone,

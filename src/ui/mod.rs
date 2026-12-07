@@ -104,6 +104,9 @@ pub struct TwirDesktopApp {
     pub(crate) video_frame: Option<Arc<RenderImage>>,
     retired_video_frames: Vec<Arc<RenderImage>>,
     pub(crate) output_devices: Vec<String>,
+    pub(crate) seek_dragging_ratio: Option<f32>,
+    last_seek_slider_val: i32,
+    ignore_seek_events: bool,
 
     pub(crate) queue: Vec<QueueItem>,
     pub(crate) remote_playback: Option<PlaybackState>,
@@ -131,6 +134,7 @@ pub struct TwirDesktopApp {
     pub(crate) ytdlp_path_input: Entity<InputState>,
     pub(crate) update_url_input: Entity<InputState>,
     pub(crate) volume_slider: Entity<SliderState>,
+    pub(crate) seek_slider: Entity<SliderState>,
 
     // SR settings numeric inputs
     pub(crate) sr_max_requests_input: Entity<InputState>,
@@ -253,6 +257,13 @@ impl TwirDesktopApp {
                 .step(1.0)
                 .default_value(f32::from(config.volume))
         });
+        let seek_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1000.0)
+                .step(1.0)
+                .default_value(0.0)
+        });
 
         let sr_max_requests_input = cx.new(|cx| InputState::new(window, cx).default_value("100"));
         let sr_skip_votes_input = cx.new(|cx| InputState::new(window, cx).default_value("3"));
@@ -268,6 +279,26 @@ impl TwirDesktopApp {
             if let SliderEvent::Change(val) = event {
                 let vol = val.start().round().clamp(0.0, 100.0) as u8;
                 this.on_volume_changed(vol, cx);
+            }
+        });
+        let seek_sub = cx.subscribe(&seek_slider, |this, _, event: &SliderEvent, cx| {
+            if this.ignore_seek_events {
+                return;
+            }
+            match event {
+                SliderEvent::Change(val) => {
+                    this.seek_dragging_ratio = Some((val.start() / 1000.0).clamp(0.0, 1.0));
+                    cx.notify();
+                }
+                SliderEvent::Release(val) => {
+                    let ratio = (val.start() / 1000.0).clamp(0.0, 1.0);
+                    this.seek_dragging_ratio = None;
+                    let duration = this.current_track_duration_secs();
+                    if duration > 0 {
+                        let target = f64::from(ratio) * (duration as f64);
+                        this.seek_to(target, cx);
+                    }
+                }
             }
         });
 
@@ -347,6 +378,9 @@ impl TwirDesktopApp {
             video_frame: None,
             retired_video_frames: Vec::new(),
             output_devices,
+            seek_dragging_ratio: None,
+            last_seek_slider_val: 0,
+            ignore_seek_events: false,
             queue: Vec::new(),
             remote_playback: None,
             now_playing: None,
@@ -370,6 +404,7 @@ impl TwirDesktopApp {
             ytdlp_path_input,
             update_url_input,
             volume_slider,
+            seek_slider,
             sr_max_requests_input,
             sr_skip_votes_input,
             sr_user_max_input,
@@ -379,7 +414,7 @@ impl TwirDesktopApp {
             sr_song_min_len_input,
             sr_song_max_len_input,
             sr_song_min_views_input,
-            _subscriptions: vec![volume_sub],
+            _subscriptions: vec![volume_sub, seek_sub],
         };
 
         if let Some(url) = app.profile.as_ref().and_then(|p| p.avatar.clone()) {
@@ -572,12 +607,69 @@ impl TwirDesktopApp {
             .as_ref()
             .map(|p| p.video_id.as_str())
             .filter(|s| !s.is_empty());
-        if let Some(next_item) = self
-            .queue
-            .iter()
-            .find(|item| Some(item.id.as_str()) != current_vid)
-        {
+        let local_vid = self.audio_snapshot.video_id.as_deref();
+        if let Some(next_item) = self.queue.iter().find(|item| {
+            Some(item.id.as_str()) != current_vid && Some(item.id.as_str()) != local_vid
+        }) {
             self.audio.prefetch(next_item.id.clone());
+        }
+    }
+
+    pub(crate) fn current_track_duration_secs(&self) -> i64 {
+        let Some(current) = self.remote_playback.as_ref() else {
+            return 0;
+        };
+        self.queue
+            .iter()
+            .find(|item| item.id == current.video_id)
+            .map(|q| q.duration_seconds)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn seek_to(&mut self, position_secs: f64, cx: &mut Context<Self>) {
+        let clamped = position_secs.max(0.0);
+        if let Some(remote) = self.remote_playback.as_mut() {
+            remote.position = clamped;
+        }
+        if self.config.local_audio_enabled {
+            self.audio.seek(clamped);
+        }
+        if self.signed_in {
+            let api = self.api.clone();
+            self.rt.spawn(async move {
+                let _ = api.song_requests_update_position(clamped).await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn sync_seek_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seek_dragging_ratio.is_some() {
+            return;
+        }
+        let duration = self.current_track_duration_secs();
+        let pos = if self.audio_snapshot.status == PlaybackStatus::Playing
+            || self.audio_snapshot.status == PlaybackStatus::Paused
+        {
+            self.audio_snapshot.position_secs
+        } else {
+            self.remote_playback
+                .as_ref()
+                .map(|p| p.position)
+                .unwrap_or(0.0)
+        };
+        let target_permille = if duration > 0 {
+            ((pos / duration as f64).clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            0
+        };
+        if (target_permille - self.last_seek_slider_val).abs() >= 2 {
+            self.last_seek_slider_val = target_permille;
+            self.ignore_seek_events = true;
+            self.seek_slider.update(cx, |slider, cx| {
+                slider.set_value(target_permille as f32, window, cx);
+            });
+            self.ignore_seek_events = false;
         }
     }
 
@@ -1635,6 +1727,7 @@ impl Render for TwirDesktopApp {
             let _ = window.drop_image(old);
         }
         self.sync_sr_inputs_if_dirty(window, cx);
+        self.sync_seek_slider(window, cx);
 
         if !self.signed_in && self.active_tab == NavTab::SongRequests {
             return div()

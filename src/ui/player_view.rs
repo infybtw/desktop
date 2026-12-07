@@ -136,17 +136,16 @@ impl TwirDesktopApp {
         };
 
         let duration_secs = current_queue_item.map(|q| q.duration_seconds).unwrap_or(0);
-        let position_secs = if self.audio_snapshot.status == PlaybackStatus::Playing
+        let live_position_secs = if self.audio_snapshot.status == PlaybackStatus::Playing
             || self.audio_snapshot.status == PlaybackStatus::Paused
         {
             self.audio_snapshot.position_secs
         } else {
             current.map(|p| p.position).unwrap_or(0.0)
         };
-        let progress_ratio = if duration_secs > 0 {
-            (position_secs / duration_secs as f64).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
+        let display_position_secs = match self.seek_dragging_ratio {
+            Some(ratio) if duration_secs > 0 => f64::from(ratio) * (duration_secs as f64),
+            _ => live_position_secs,
         };
 
         let (badge_label, badge_bg, badge_fg) = match &self.audio_snapshot.status {
@@ -277,25 +276,15 @@ impl TwirDesktopApp {
                                     .child(subtitle),
                             ),
                     )
-                    // Transport + progress bar
+                    // Transport + interactive seek slider
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
                             .child(
-                                div()
-                                    .w_full()
-                                    .h(px(4.))
-                                    .rounded_full()
-                                    .bg(theme::bg_muted())
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(progress_ratio))
-                                            .bg(theme::primary()),
-                                    ),
+                                Slider::new(&self.seek_slider)
+                                    .disabled(current.is_none() || duration_secs <= 0),
                             )
                             .child(
                                 div()
@@ -336,11 +325,11 @@ impl TwirDesktopApp {
                                         if duration_secs > 0 {
                                             format!(
                                                 "{} / {}",
-                                                format_secs(position_secs as i64),
+                                                format_secs(display_position_secs as i64),
                                                 format_secs(duration_secs)
                                             )
                                         } else {
-                                            format_secs(position_secs as i64)
+                                            format_secs(display_position_secs as i64)
                                         },
                                     )),
                             ),
