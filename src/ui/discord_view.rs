@@ -422,12 +422,22 @@ impl TwirDesktopApp {
                     .child(
                         section_panel(
                             "App Updates",
-                            Some("Automatic delta updates powered by Velopack."),
+                            Some("Automatic delta updates via GitHub Releases & Velopack."),
                             Some(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(action_btn_sm(
+                                        "open-changelog-btn",
+                                        BtnVariant::Ghost,
+                                        Some("external-link"),
+                                        "Release Notes",
+                                        cx.listener(|this, _, _, _| {
+                                            let url = this.update_status.changelog_url();
+                                            let _ = open::that(&url);
+                                        }),
+                                    ))
                                     .child(action_btn_sm(
                                         "check-updates-btn",
                                         BtnVariant::Secondary,
@@ -457,11 +467,7 @@ impl TwirDesktopApp {
                                 .py_3()
                                 .text_xs()
                                 .text_color(theme::ink_secondary())
-                                .child(if self.config.resolved_update_feed_url().is_empty() {
-                                    "Auto-update feed is not configured in this build.".to_owned()
-                                } else {
-                                    self.update_status.label()
-                                }),
+                                .child(self.update_status.label()),
                         ),
                     ),
             )

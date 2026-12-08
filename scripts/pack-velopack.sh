@@ -5,15 +5,12 @@ set -euo pipefail
 # bundling `ffmpeg`, `yt-dlp`, and optional `deno` sidecar binaries next to the app
 # so users get native YouTube video + audio out of the box.
 #
-# Requires: `cargo`, `vpk` (`dotnet tool update -g vpk`), and `curl` (or pre-staged binaries in ./vendor-bins/<os>/).
+# Requires: `cargo`, `vpk` (`dotnet tool install --global vpk --version 1.3.39-g8d2844f`), and `curl` (or pre-staged binaries in ./vendor-bins/<os>/).
 #
 # Usage:
 #   ./scripts/pack-velopack.sh [version] [output-dir]
 # Example:
 #   ./scripts/pack-velopack.sh 0.1.0 ./Releases
-#
-# When S3 is configured, upload the generated directory with:
-#   vpk upload s3 --outputDir ./Releases --bucket <BUCKET> --region <REGION> --endpoint <ENDPOINT>
 
 VERSION="${1:-$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')}"
 OUT_DIR="${2:-./Releases}"
@@ -28,6 +25,7 @@ OS="$(uname -s)"
 case "$OS" in
   Linux*)
     PLATFORM="linux"
+    RUNTIME="linux-x64"
     EXE_NAME="twir-desktop"
     YTDLP_ASSET="yt-dlp_linux"
     YTDLP_BIN="yt-dlp"
@@ -36,6 +34,7 @@ case "$OS" in
     ;;
   Darwin*)
     PLATFORM="osx"
+    RUNTIME="osx-arm64"
     EXE_NAME="twir-desktop"
     YTDLP_ASSET="yt-dlp_macos"
     YTDLP_BIN="yt-dlp"
@@ -44,6 +43,7 @@ case "$OS" in
     ;;
   MINGW*|MSYS*|CYGWIN*)
     PLATFORM="win"
+    RUNTIME="win-x64"
     EXE_NAME="twir-desktop.exe"
     YTDLP_ASSET="yt-dlp.exe"
     YTDLP_BIN="yt-dlp.exe"
@@ -88,12 +88,16 @@ elif command -v "$DENO_BIN" >/dev/null 2>&1; then
   chmod +x "$PACK_DIR/$DENO_BIN" || true
 fi
 
-vpk "[$PLATFORM]" pack \
+vpk pack \
   --packId TwirDesktop \
   --packVersion "$VERSION" \
   --packDir "$PACK_DIR" \
   --mainExe "$EXE_NAME" \
+  --runtime "$RUNTIME" \
+  --channel "$RUNTIME" \
+  --packAuthors Twir \
   --packTitle "Twir Desktop" \
+  --delta BestSpeed \
   --outputDir "$OUT_DIR"
 
 echo "Velopack release v$VERSION packaged into $OUT_DIR"

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::hotkeys::HotkeyConfig;
+use crate::updater::DEFAULT_RELEASE_REPOSITORY_URL;
 
 /// Default Twir base URL. Can be overridden via `.env` / `TWIR_ORIGIN` or in Settings.
 pub const DEFAULT_TWIR_ORIGIN: &str = "https://twir.app";
@@ -23,7 +24,8 @@ pub const COMPILED_OAUTH_CLIENT_ID: Option<&str> = option_env!("TWIR_OAUTH_CLIEN
 /// Default Discord Application ID baked at build time (via `.env` or `TWIR_DISCORD_APP_ID`).
 pub const COMPILED_DISCORD_APP_ID: Option<&str> = option_env!("TWIR_DISCORD_APP_ID");
 
-/// Default Velopack S3/HTTP feed URL baked at build time (via `.env` or `TWIR_UPDATE_URL`).
+/// Optional Velopack update feed override baked at build time (via `.env` or `TWIR_UPDATE_URL`).
+/// Defaults to GitHub Releases (`https://github.com/twirapp/desktop`).
 pub const COMPILED_UPDATE_URL: Option<&str> = option_env!("TWIR_UPDATE_URL");
 
 fn env_or_compiled(key: &str, compiled: Option<&str>) -> Option<String> {
@@ -121,7 +123,7 @@ impl Default for AppConfig {
                 .unwrap_or_default(),
             presence_source: PresenceSource::Auto,
             update_feed_url: env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
-                .unwrap_or_default(),
+                .unwrap_or_else(|| DEFAULT_RELEASE_REPOSITORY_URL.to_owned()),
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -133,9 +135,10 @@ impl AppConfig {
         env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID).unwrap_or_default()
     }
 
-    /// Returns the build-time or runtime-env Velopack update feed URL (not user-editable).
+    /// Returns the Velopack update source URL (env / build-time override or GitHub Releases).
     pub fn resolved_update_feed_url(&self) -> String {
-        env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL).unwrap_or_default()
+        env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
+            .unwrap_or_else(|| DEFAULT_RELEASE_REPOSITORY_URL.to_owned())
     }
 
     /// Fills any empty connection/app IDs from runtime env or build-time `.env` defaults.

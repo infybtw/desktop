@@ -6,52 +6,109 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Release version (e.g. 0.1.0). Defaults to Cargo.toml version.'
-        required: false
+      tag:
+        description: 'Existing vX.Y.Z tag to publish or retry (e.g. v0.1.0)'
+        required: true
         type: string
 
 permissions:
-  contents: write
+  actions: read
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-publish:
-    name: Build & Publish (${{ matrix.os_label }})
+  version:
+    name: Validate release tag
+    if: github.event_name != 'push' || github.event.deleted == false
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
+            echo 'Stable vX.Y.Z tag required' >&2
+            exit 1
+          }
+          sha="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          test "$sha" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$sha" origin/main
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq 'first(.[] | select(.draft == false and .prerelease == false)) | .tag_name // ""')"
+          if test -n "$latest"; then
+            test "$latest" != "$RELEASE_TAG" || {
+              echo 'This version is already published; push a new patch tag instead' >&2
+              exit 1
+            }
+            test "$(printf '%s\n%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -n 1)" = "$RELEASE_TAG" || {
+              echo 'Release version must be newer than the current published release' >&2
+              exit 1
+            }
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Package (${{ matrix.os_label }})
+    needs: version
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-22.04
             os_label: Linux x64
-            vpk_os: linux
-            channel: linux
+            runtime: linux-x64
             exe_name: twir-desktop
+            pack_dir: ./target/velopack-stage
           - runner: windows-latest
             os_label: Windows x64
-            vpk_os: win
-            channel: win
+            runtime: win-x64
             exe_name: twir-desktop.exe
-          - runner: macos-latest
+            pack_dir: ./target/velopack-stage
+          - runner: macos-15
             os_label: macOS arm64
-            vpk_os: osx
-            channel: osx
+            runtime: osx-arm64
             exe_name: twir-desktop
+            pack_dir: ./target/velopack-stage/Twir Desktop.app
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
 
       - name: Install Linux system libraries
-        if: matrix.vpk_os == 'linux'
+        if: matrix.runtime == 'linux-x64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libwayland-dev libx11-dev libxkbcommon-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libfontconfig1-dev libssl-dev fuse libfuse2
+            pkg-config libasound2-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libssl-dev libfuse2
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -64,156 +121,179 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Install Velopack CLI (vpk)
-        shell: bash
+      - name: Install matching Velopack CLI (vpk)
         run: |
-          dotnet tool install -g vpk || dotnet tool update -g vpk
+          dotnet tool install --global vpk --version 1.3.39-g8d2844f
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
-      - name: Resolve release version
-        id: meta
-        shell: bash
-        run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VER="${{ github.event.inputs.version }}"
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
-
       - name: Build release binary
-        shell: bash
         env:
           TWIR_ORIGIN: ${{ secrets.TWIR_ORIGIN }}
           TWIR_OAUTH_CLIENT_ID: ${{ secrets.TWIR_OAUTH_CLIENT_ID }}
           TWIR_DISCORD_APP_ID: ${{ secrets.TWIR_DISCORD_APP_ID }}
-          TWIR_UPDATE_URL_SECRET: ${{ secrets.TWIR_UPDATE_URL }}
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-        run: |
-          if [ -n "$TWIR_UPDATE_URL_SECRET" ]; then
-            export TWIR_UPDATE_URL="$TWIR_UPDATE_URL_SECRET"
-          elif [ -n "$S3_ENDPOINT" ] && [ -n "$S3_BUCKET" ]; then
-            export TWIR_UPDATE_URL="${S3_ENDPOINT%/}/${S3_BUCKET}"
-          elif [ -n "$S3_BUCKET" ] && [ -n "$S3_REGION" ]; then
-            export TWIR_UPDATE_URL="https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com"
-          fi
-          cargo build --release
+          TWIR_UPDATE_URL: ${{ secrets.TWIR_UPDATE_URL }}
+        run: cargo build --release
 
       - name: Stage bundled binaries (twir-desktop + yt-dlp + ffmpeg)
-        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RUNTIME: ${{ matrix.runtime }}
+          EXE_NAME: ${{ matrix.exe_name }}
         run: |
           STAGE="./target/velopack-stage"
           rm -rf "$STAGE" ./Releases
           mkdir -p "$STAGE" ./Releases
-          cp "target/release/${{ matrix.exe_name }}" "$STAGE/${{ matrix.exe_name }}"
 
-          if [ "${{ matrix.vpk_os }}" = "linux" ]; then
+          if [ "$RUNTIME" = "linux-x64" ]; then
+            cp "target/release/$EXE_NAME" "$STAGE/$EXE_NAME"
             curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o "$STAGE/yt-dlp"
-            chmod +x "$STAGE/yt-dlp" "$STAGE/${{ matrix.exe_name }}"
+            chmod +x "$STAGE/yt-dlp" "$STAGE/$EXE_NAME"
             curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz" -o /tmp/ffmpeg.tar.xz
             tar -xf /tmp/ffmpeg.tar.xz -C /tmp
             cp /tmp/ffmpeg-master-latest-linux64-lgpl/bin/ffmpeg "$STAGE/ffmpeg"
             chmod +x "$STAGE/ffmpeg"
-          elif [ "${{ matrix.vpk_os }}" = "win" ]; then
+          elif [ "$RUNTIME" = "win-x64" ]; then
+            cp "target/release/$EXE_NAME" "$STAGE/$EXE_NAME"
             curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "$STAGE/yt-dlp.exe"
             curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -o /tmp/ffmpeg.zip
             unzip -q /tmp/ffmpeg.zip -d /tmp/ffmpeg-win
             cp /tmp/ffmpeg-win/ffmpeg-master-latest-win64-lgpl/bin/ffmpeg.exe "$STAGE/ffmpeg.exe"
-          elif [ "${{ matrix.vpk_os }}" = "osx" ]; then
-            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "$STAGE/yt-dlp"
-            chmod +x "$STAGE/yt-dlp" "$STAGE/${{ matrix.exe_name }}"
+          elif [ "$RUNTIME" = "osx-arm64" ]; then
+            APP="$STAGE/Twir Desktop.app"
+            MACOS_DIR="$APP/Contents/MacOS"
+            mkdir -p "$MACOS_DIR" "$APP/Contents/Resources"
+            cp "target/release/$EXE_NAME" "$MACOS_DIR/$EXE_NAME"
+            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "$MACOS_DIR/yt-dlp"
+            chmod +x "$MACOS_DIR/yt-dlp" "$MACOS_DIR/$EXE_NAME"
             if curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o /tmp/ffmpeg-mac.zip; then
               unzip -qo /tmp/ffmpeg-mac.zip -d /tmp/ffmpeg-mac
-              cp /tmp/ffmpeg-mac/ffmpeg "$STAGE/ffmpeg"
-              chmod +x "$STAGE/ffmpeg"
+              cp /tmp/ffmpeg-mac/ffmpeg "$MACOS_DIR/ffmpeg"
+              chmod +x "$MACOS_DIR/ffmpeg"
             else
               echo "Static macOS ffmpeg download failed; packaging audio-only fallback"
             fi
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0"><dict>' \
+              '  <key>CFBundleName</key><string>Twir Desktop</string>' \
+              '  <key>CFBundleDisplayName</key><string>Twir Desktop</string>' \
+              '  <key>CFBundleIdentifier</key><string>app.twir.desktop</string>' \
+              '  <key>CFBundleExecutable</key><string>twir-desktop</string>' \
+              '  <key>CFBundlePackageType</key><string>APPL</string>' \
+              "  <key>CFBundleVersion</key><string>${RELEASE_VERSION}</string>" \
+              "  <key>CFBundleShortVersionString</key><string>${RELEASE_VERSION}</string>" \
+              '  <key>NSHighResolutionCapable</key><true/>' \
+              '  <key>LSMinimumSystemVersion</key><string>13.0</string>' \
+              '</dict></plist>' > "$APP/Contents/Info.plist"
+            plutil -lint "$APP/Contents/Info.plist"
           fi
 
-      - name: Download previous Velopack release from S3 (for delta patches)
-        shell: bash
+      - name: Download previous release from GitHub (for delta patches)
         env:
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME: ${{ matrix.runtime }}
         run: |
-          if [ -z "$S3_BUCKET" ] || [ -z "$S3_ACCESS_KEY_ID" ] || [ -z "$S3_SECRET_ACCESS_KEY" ]; then
-            echo "S3 credentials not configured; skipping delta download"
-            exit 0
-          fi
-          S3_LOC_ARGS=()
-          if [ -n "$S3_ENDPOINT" ]; then
-            S3_LOC_ARGS+=(--endpoint "$S3_ENDPOINT")
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .assets[].name' > "$RUNNER_TEMP/release-assets.txt"
+          if grep -Fxq "releases.$RUNTIME.json" "$RUNNER_TEMP/release-assets.txt"; then
+            vpk download github \
+              --repoUrl "https://github.com/$GITHUB_REPOSITORY" \
+              --token "$GH_TOKEN" \
+              --channel "$RUNTIME" \
+              --outputDir ./Releases
           else
-            S3_LOC_ARGS+=(--region "$S3_REGION")
+            echo "No published $RUNTIME feed yet; creating initial full release."
           fi
-          vpk download s3 \
-            --outputDir ./Releases \
-            --bucket "$S3_BUCKET" \
-            --channel "${{ matrix.channel }}" \
-            --keyId "$S3_ACCESS_KEY_ID" \
-            --secret "$S3_SECRET_ACCESS_KEY" \
-            "${S3_LOC_ARGS[@]}" || echo "No prior S3 release found (first release)"
 
-      - name: Package with Velopack
-        shell: bash
+      - name: Package installer and update feed with Velopack
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RUNTIME: ${{ matrix.runtime }}
+          EXE_NAME: ${{ matrix.exe_name }}
+          PACK_DIR: ${{ matrix.pack_dir }}
         run: |
-          vpk "[${{ matrix.vpk_os }}]" pack \
+          printf 'Twir Desktop %s\n\nSee GitHub Releases for full changelog.\n' "$RELEASE_VERSION" > release-notes.md
+          vpk pack \
             --packId TwirDesktop \
-            --packVersion "${{ steps.meta.outputs.version }}" \
-            --packDir ./target/velopack-stage \
-            --mainExe "${{ matrix.exe_name }}" \
+            --packVersion "$RELEASE_VERSION" \
+            --packDir "$PACK_DIR" \
+            --mainExe "$EXE_NAME" \
+            --runtime "$RUNTIME" \
+            --channel "$RUNTIME" \
+            --packAuthors Twir \
             --packTitle "Twir Desktop" \
-            --channel "${{ matrix.channel }}" \
+            --delta BestSpeed \
+            --releaseNotes release-notes.md \
             --outputDir ./Releases
+          printf 'Platform: %s\nVersion: %s\nSigning: unsigned\n' "$RUNTIME" "$RELEASE_VERSION" > "Releases/signature-$RUNTIME.txt"
+          test -s "Releases/releases.$RUNTIME.json"
 
-      - name: Upload Velopack release to S3
-        shell: bash
-        env:
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-        run: |
-          if [ -z "$S3_BUCKET" ] || [ -z "$S3_ACCESS_KEY_ID" ] || [ -z "$S3_SECRET_ACCESS_KEY" ]; then
-            echo "S3 credentials not configured; skipping S3 upload"
-            exit 0
-          fi
-          S3_LOC_ARGS=()
-          if [ -n "$S3_ENDPOINT" ]; then
-            S3_LOC_ARGS+=(--endpoint "$S3_ENDPOINT")
-          else
-            S3_LOC_ARGS+=(--region "$S3_REGION")
-          fi
-          vpk upload s3 \
-            --outputDir ./Releases \
-            --bucket "$S3_BUCKET" \
-            --channel "${{ matrix.channel }}" \
-            --keyId "$S3_ACCESS_KEY_ID" \
-            --secret "$S3_SECRET_ACCESS_KEY" \
-            "${S3_LOC_ARGS[@]}"
-
-      - name: Publish installers to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Upload platform release assets
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            Releases/*Setup*
-            Releases/*.AppImage
-            Releases/*.dmg
-            Releases/*.pkg
-            Releases/*.zip
-            Releases/*.nupkg
-            Releases/releases.*.json
-          generate_release_notes: true
+          name: desktop-${{ matrix.runtime }}
+          path: Releases/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+
+      - name: Assemble and verify all release assets and feeds
+        run: bash .github/scripts/assemble-release-assets.sh release-assets final-assets "$RELEASE_VERSION"
+
+      - name: Render download links table
+        run: |
+          bash .github/scripts/render-release-downloads.sh final-assets \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$RELEASE_TAG" > "$RUNNER_TEMP/release-downloads.md"
+
+      - name: Create or resume draft release
+        run: |
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$RELEASE_SHA" = "$(git rev-parse 'FETCH_HEAD^{commit}')"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | [.id, .draft] | @tsv" > "$RUNNER_TEMP/existing-release.txt"
+          if test -s "$RUNNER_TEMP/existing-release.txt"; then
+            read -r id draft < "$RUNNER_TEMP/existing-release.txt"
+            test "$draft" = true || { echo 'Refusing to overwrite an already published release' >&2; exit 1; }
+          else
+            {
+              cat "$RUNNER_TEMP/release-downloads.md"
+              printf '\nNative GPUI desktop companion for [Twir](https://twir.app) (Windows x64, macOS Apple Silicon, Linux x64).\n\n'
+              printf 'Source: `%s`\n\n' "$RELEASE_SHA"
+              printf 'Unsigned macOS builds are not notarized; unsigned Windows builds may show SmartScreen warnings.\n\n'
+              printf 'Use the installer for your platform. `SHA256SUMS` covers every attached package and update feed.\n'
+            } > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --target "$RELEASE_SHA" --draft --title "Twir Desktop $RELEASE_TAG" \
+              --generate-notes --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+      - name: Upload all platform assets and publish release
+        run: |
+          gh release upload "$RELEASE_TAG" final-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$RELEASE_TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
