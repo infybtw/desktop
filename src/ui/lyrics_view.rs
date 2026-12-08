@@ -79,7 +79,12 @@ impl TwirDesktopApp {
         }
     }
 
-    pub(crate) fn render_cinema_lyrics_view(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_cinema_lyrics_view(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let narrow = viewport_width < 880.0;
         let current = self.remote_playback.as_ref();
         let current_queue_item =
             current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
@@ -144,10 +149,13 @@ impl TwirDesktopApp {
         };
 
         let show_video = self.lyrics_show_video && self.video_frame.is_some();
+        let video_w = if narrow { px(260.) } else { px(360.) };
+        let video_h = if narrow { px(146.) } else { px(202.) };
+        let cover_size = if narrow { px(220.) } else { px(310.) };
         let cover_element: AnyElement = if show_video && let Some(frame) = &self.video_frame {
             div()
-                .w(px(360.))
-                .h(px(202.))
+                .w(video_w)
+                .h(video_h)
                 .rounded(px(12.))
                 .bg(rgb(0x000000))
                 .shadow(theme::media_shadow())
@@ -160,7 +168,7 @@ impl TwirDesktopApp {
                 .into_any_element()
         } else if let Some(thumb) = &self.thumb_image {
             div()
-                .size(px(310.))
+                .size(cover_size)
                 .rounded(px(12.))
                 .bg(rgb(0x0d0d0d))
                 .shadow(theme::media_shadow())
@@ -173,7 +181,7 @@ impl TwirDesktopApp {
                 .into_any_element()
         } else {
             div()
-                .size(px(310.))
+                .size(cover_size)
                 .rounded(px(12.))
                 .bg(Hsla::from(rgb(0x000000)).opacity(0.28))
                 .flex()
@@ -396,17 +404,17 @@ impl TwirDesktopApp {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .px_8()
+                            .px(if narrow { px(20.) } else { px(32.) })
                             .pb_6()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_10()
+                            .gap(if narrow { px(24.) } else { px(40.) })
                             .overflow_hidden()
                             // Left column: live video or cover art + title + artist
                             .child(
                                 div()
-                                    .w(if show_video { px(360.) } else { px(310.) })
+                                    .w(if show_video { video_w } else { cover_size })
                                     .flex_shrink_0()
                                     .flex()
                                     .flex_col()

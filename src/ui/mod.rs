@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -2827,22 +2829,33 @@ impl TwirDesktopApp {
         set_val(&self.tr_user_denied_input, s.translations.user.denied);
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile_card = self.render_profile_card(cx);
+    fn render_sidebar(&self, viewport_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_only = viewport_width < 760.0;
+        let sidebar_width = if icon_only {
+            px(64.)
+        } else if viewport_width < 980.0 {
+            px(200.)
+        } else {
+            px(240.)
+        };
+
+        let profile_card = self.render_profile_card(icon_only, cx);
         let nav_item = |id: &'static str,
                         icon_name: &'static str,
                         label: &'static str,
                         tab: NavTab| {
             let active = self.active_tab == tab;
+            let tip: SharedString = label.into();
             div()
                 .id(id)
                 .w_full()
-                .h(px(32.))
-                .px_2p5()
+                .h(px(34.))
+                .px(if icon_only { px(0.) } else { px(10.) })
                 .rounded(theme::RADIUS_SM)
                 .flex()
                 .items_center()
-                .gap_2()
+                .justify_center()
+                .when(!icon_only, |el| el.justify_start().gap_2())
                 .cursor_pointer()
                 .bg(if active {
                     theme::bg_muted()
@@ -2857,6 +2870,9 @@ impl TwirDesktopApp {
                 } else {
                     theme::ink_secondary()
                 })
+                .when(icon_only, |el| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_tab = tab;
                     if tab == NavTab::SongRequests && this.signed_in && this.sr_settings.is_none() {
@@ -2866,14 +2882,14 @@ impl TwirDesktopApp {
                 }))
                 .child(lucide(
                     icon_name,
-                    15.,
+                    if icon_only { 17. } else { 15. },
                     if active {
                         theme::ink_primary()
                     } else {
                         theme::ink_muted()
                     },
                 ))
-                .child(label)
+                .children((!icon_only).then_some(label))
         };
 
         let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
@@ -2883,7 +2899,7 @@ impl TwirDesktopApp {
         let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
 
         div()
-            .w(px(240.))
+            .w(sidebar_width)
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2897,7 +2913,7 @@ impl TwirDesktopApp {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .px_3()
+                    .px(if icon_only { px(10.) } else { px(12.) })
                     .pt_2p5()
                     .pb_2()
                     // Brand header (exact BetaSidebar h-9 px-1 gap-2)
@@ -2907,19 +2923,20 @@ impl TwirDesktopApp {
                             .px_1()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .justify_center()
+                            .when(!icon_only, |el| el.justify_start().gap_2())
                             .child(
                                 img(Arc::clone(&self.logo_image))
                                     .size(px(24.))
                                     .rounded_full(),
                             )
-                            .child(
+                            .children((!icon_only).then(|| {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_primary())
-                                    .child("Twir"),
-                            ),
+                                    .child("Twir")
+                            })),
                     )
                     // Navigation items
                     .child(
@@ -2959,12 +2976,12 @@ impl TwirDesktopApp {
                     .flex()
                     .flex_col()
                     .gap_2p5()
-                    .px_3()
+                    .px(if icon_only { px(8.) } else { px(12.) })
                     .pt_2p5()
                     .pb_3()
                     .border_t_1()
                     .border_color(theme::border_hairline())
-                    .child(
+                    .children((!icon_only).then(|| {
                         div()
                             .flex()
                             .flex_col()
@@ -2994,22 +3011,62 @@ impl TwirDesktopApp {
                                     (false, _) => "Missing",
                                 },
                                 ytdlp_ok,
-                            )),
-                    )
+                            ))
+                    }))
+                    .children(icon_only.then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .child(div().size(px(6.)).rounded_full().bg(if discord_ok {
+                                theme::status_success()
+                            } else {
+                                theme::status_warning()
+                            }))
+                            .child(div().size(px(6.)).rounded_full().bg(if hotkeys_ok {
+                                theme::status_success()
+                            } else {
+                                theme::status_warning()
+                            }))
+                            .child(div().size(px(6.)).rounded_full().bg(if ytdlp_ok {
+                                theme::status_success()
+                            } else {
+                                theme::status_warning()
+                            }))
+                    }))
                     .child(profile_card)
-                    .child(
+                    .children((!icon_only).then(|| {
                         div()
                             .px_1()
                             .font_family(theme::mono_font())
                             .text_xs()
                             .text_color(theme::ink_muted())
-                            .child(format!("v{APP_VERSION}")),
-                    ),
+                            .child(format!("v{APP_VERSION}"))
+                    })),
             )
     }
 
-    fn render_profile_card(&self, cx: &mut Context<Self>) -> Div {
+    fn render_profile_card(&self, icon_only: bool, cx: &mut Context<Self>) -> Div {
         if !self.signed_in {
+            if icon_only {
+                return div()
+                    .w_full()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .rounded_full()
+                            .bg(theme::bg_muted())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide("shield-check", 14., theme::ink_muted())),
+                    );
+            }
             return div()
                 .w_full()
                 .px_2p5()
@@ -3093,6 +3150,33 @@ impl TwirDesktopApp {
                 .into_any_element()
         };
 
+        let avatar_with_live = div()
+            .relative()
+            .size(px(28.))
+            .flex_shrink_0()
+            .child(avatar_el)
+            .children(is_live.then(|| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(theme::status_live())
+                    .border_1()
+                    .border_color(theme::bg_muted())
+            }));
+
+        if icon_only {
+            return div()
+                .w_full()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(avatar_with_live);
+        }
+
         div()
             .w_full()
             .px_2p5()
@@ -3102,24 +3186,7 @@ impl TwirDesktopApp {
             .flex()
             .items_center()
             .gap_2p5()
-            .child(
-                div()
-                    .relative()
-                    .size(px(28.))
-                    .flex_shrink_0()
-                    .child(avatar_el)
-                    .children(is_live.then(|| {
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .right_0()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(theme::status_live())
-                            .border_1()
-                            .border_color(theme::bg_muted())
-                    })),
-            )
+            .child(avatar_with_live)
             .child(
                 div()
                     .flex_1()
@@ -3353,6 +3420,8 @@ impl Render for TwirDesktopApp {
         self.sync_volume_slider(window, cx);
         self.sync_seek_slider(window, cx);
 
+        let viewport_width = f32::from(window.viewport_size().width);
+
         if !self.signed_in && self.active_tab == NavTab::SongRequests {
             return div()
                 .size_full()
@@ -3360,10 +3429,11 @@ impl Render for TwirDesktopApp {
                 .flex()
                 .bg(theme::bg_canvas())
                 .text_color(theme::ink_primary())
-                .child(self.render_sidebar(cx))
+                .child(self.render_sidebar(viewport_width, cx))
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .h_full()
                         .flex()
                         .flex_col()
@@ -3383,8 +3453,8 @@ impl Render for TwirDesktopApp {
                 .bg(theme::bg_canvas())
                 .text_color(theme::ink_primary())
                 .overflow_hidden()
-                .child(self.render_cinema_lyrics_view(cx))
-                .child(self.render_player_dock(cx));
+                .child(self.render_cinema_lyrics_view(viewport_width, cx))
+                .child(self.render_player_dock(viewport_width, cx));
         }
 
         let page: AnyElement = match self.active_tab {
@@ -3398,26 +3468,32 @@ impl Render for TwirDesktopApp {
             .size_full()
             .font_family(theme::ui_font())
             .flex()
+            .flex_col()
             .bg(theme::bg_canvas())
             .text_color(theme::ink_primary())
-            .child(self.render_sidebar(cx))
+            .overflow_hidden()
             .child(
                 div()
                     .flex_1()
-                    .h_full()
+                    .min_h_0()
+                    .w_full()
                     .flex()
-                    .flex_col()
                     .overflow_hidden()
+                    .child(self.render_sidebar(viewport_width, cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_h_0()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
                             .child(page),
-                    )
-                    .children(self.signed_in.then(|| self.render_player_dock(cx))),
+                    ),
+            )
+            .children(
+                self.signed_in
+                    .then(|| self.render_player_dock(viewport_width, cx)),
             )
     }
 }

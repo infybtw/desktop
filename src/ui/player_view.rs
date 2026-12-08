@@ -835,7 +835,7 @@ impl TwirDesktopApp {
     }
 
     /// Persistent bottom playback dock aligned with Dashboard Beta surfaces & spacing (`h-[72px] px-6`).
-    pub(crate) fn render_player_dock(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_player_dock(&self, viewport_width: f32, cx: &mut Context<Self>) -> Div {
         let current = self.remote_playback.as_ref();
         let current_queue_item =
             current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
@@ -863,18 +863,48 @@ impl TwirDesktopApp {
             .filter(|id| !id.is_empty())
             .or_else(|| self.queue.first().map(|q| q.id.clone()));
 
-        let duration_secs = current_queue_item.map(|q| q.duration_seconds).unwrap_or(0);
-        let live_position_secs = if self.audio_snapshot.status == PlaybackStatus::Playing
-            || self.audio_snapshot.status == PlaybackStatus::Paused
-        {
-            self.audio_snapshot.position_secs
-        } else {
-            current.map(|p| p.position).unwrap_or(0.0)
-        };
+        let duration_secs = self.current_track_duration_secs();
+        let live_position_secs = self.live_playback_position_secs();
         let display_position_secs = match self.seek_dragging_ratio {
             Some(ratio) if duration_secs > 0 => f64::from(ratio) * (duration_secs as f64),
             _ => live_position_secs,
         };
+
+        let compact = viewport_width < 760.0;
+        let medium = !compact && viewport_width < 980.0;
+
+        let dock_px = if compact {
+            px(12.)
+        } else if medium {
+            px(16.)
+        } else {
+            px(24.)
+        };
+        let dock_gap = if compact {
+            px(8.)
+        } else if medium {
+            px(12.)
+        } else {
+            px(16.)
+        };
+        let track_width = if compact {
+            px(136.)
+        } else if medium {
+            px(168.)
+        } else {
+            px(220.)
+        };
+        let thumb_size = if compact { px(34.) } else { px(40.) };
+        let time_min_w = if compact { px(34.) } else { px(42.) };
+        let volume_slider_w = if compact {
+            px(58.)
+        } else if medium {
+            px(72.)
+        } else {
+            px(84.)
+        };
+        let right_btn_size = if compact { 26. } else { 28. };
+        let right_gap = if compact { px(4.) } else { px(6.) };
 
         let vol_icon = if self.config.volume == 0 {
             "volume-x"
@@ -886,13 +916,15 @@ impl TwirDesktopApp {
 
         let thumb_el: AnyElement = if let Some(thumb) = &self.thumb_image {
             img(Arc::clone(thumb))
-                .size(px(40.))
+                .size(thumb_size)
+                .flex_shrink_0()
                 .rounded(RADIUS_MD)
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
         } else {
             div()
-                .size(px(40.))
+                .size(thumb_size)
+                .flex_shrink_0()
                 .rounded(RADIUS_MD)
                 .bg(theme::bg_muted())
                 .flex()
@@ -933,22 +965,25 @@ impl TwirDesktopApp {
             .w_full()
             .h(px(76.))
             .flex_shrink_0()
-            .px_6()
+            .px(dock_px)
             .bg(theme::bg_dock())
             .border_t_1()
             .border_color(theme::border_hairline())
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
+            .gap(dock_gap)
+            .overflow_hidden()
             // Left: mini artwork + track title
             .child(
                 div()
-                    .w(px(200.))
-                    .flex_shrink_0()
+                    .w(track_width)
+                    .min_w(px(110.))
+                    .flex_shrink(1.0)
                     .flex()
                     .items_center()
-                    .gap_2p5()
+                    .gap_2()
+                    .overflow_hidden()
                     .child(thumb_el)
                     .child(
                         div()
@@ -978,8 +1013,8 @@ impl TwirDesktopApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(220.))
-                    .max_w(px(460.))
+                    .min_w(px(130.))
+                    .max_w(px(480.))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1038,10 +1073,10 @@ impl TwirDesktopApp {
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .min_w(px(42.))
+                                    .min_w(time_min_w)
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_right()
@@ -1058,7 +1093,7 @@ impl TwirDesktopApp {
                             )
                             .child(
                                 div()
-                                    .min_w(px(42.))
+                                    .min_w(time_min_w)
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .font_family(theme::mono_font())
@@ -1079,11 +1114,11 @@ impl TwirDesktopApp {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_1p5()
+                    .gap(right_gap)
                     .child(icon_btn_tip(
                         "dock-lyrics-cinema",
                         "mic-vocal",
-                        28.,
+                        right_btn_size,
                         14.,
                         self.lyrics_cinema_open,
                         lyrics_tip,
@@ -1094,7 +1129,7 @@ impl TwirDesktopApp {
                     .child(icon_btn_tip(
                         "dock-queue-drawer",
                         "list-music",
-                        28.,
+                        right_btn_size,
                         14.,
                         self.lyrics_cinema_open && self.lyrics_queue_open,
                         queue_tip,
@@ -1105,7 +1140,7 @@ impl TwirDesktopApp {
                     .child(icon_btn_tip(
                         "dock-local-audio",
                         "laptop",
-                        28.,
+                        right_btn_size,
                         14.,
                         local_on,
                         desktop_audio_tip,
@@ -1116,7 +1151,7 @@ impl TwirDesktopApp {
                     .child(icon_btn_tip(
                         "dock-mute",
                         vol_icon,
-                        28.,
+                        right_btn_size,
                         14.,
                         false,
                         mute_tip,
@@ -1124,10 +1159,15 @@ impl TwirDesktopApp {
                             this.toggle_mute(cx);
                         }),
                     ))
-                    .child(div().w(px(76.)).child(Slider::new(&self.volume_slider)))
                     .child(
                         div()
-                            .min_w(px(34.))
+                            .w(volume_slider_w)
+                            .flex_shrink_0()
+                            .child(Slider::new(&self.volume_slider)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(32.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_right()

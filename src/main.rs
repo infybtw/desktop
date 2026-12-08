@@ -57,7 +57,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(600.))),
+                window_min_size: Some(size(px(640.), px(520.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Twir Desktop".into()),
                     ..Default::default()
