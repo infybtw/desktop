@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0). Defaults to Cargo.toml version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-publish:
+    name: Build & Publish (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os_label: Linux x64
+            vpk_os: linux
+            channel: linux-x64
+            exe_name: twir-desktop
+          - runner: windows-latest
+            os_label: Windows x64
+            vpk_os: win
+            channel: win-x64
+            exe_name: twir-desktop.exe
+          - runner: macos-latest
+            os_label: macOS arm64
+            vpk_os: osx
+            channel: osx-arm64
+            exe_name: twir-desktop
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: matrix.vpk_os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libwayland-dev libx11-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libssl-dev fuse libfuse2
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET for Velopack CLI
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Velopack CLI (vpk)
+        shell: bash
+        run: |
+          dotnet tool install -g vpk || dotnet tool update -g vpk
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VER="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TWIR_ORIGIN: ${{ secrets.TWIR_ORIGIN }}
+          TWIR_OAUTH_CLIENT_ID: ${{ secrets.TWIR_OAUTH_CLIENT_ID }}
+          TWIR_DISCORD_APP_ID: ${{ secrets.TWIR_DISCORD_APP_ID }}
+          TWIR_UPDATE_URL: ${{ secrets.TWIR_UPDATE_URL }}
+        run: cargo build --release
+
+      - name: Stage bundled binaries (twir-desktop + yt-dlp + ffmpeg)
+        shell: bash
+        run: |
+          STAGE="./target/velopack-stage"
+          rm -rf "$STAGE" ./Releases
+          mkdir -p "$STAGE" ./Releases
+          cp "target/release/${{ matrix.exe_name }}" "$STAGE/${{ matrix.exe_name }}"
+
+          if [ "${{ matrix.vpk_os }}" = "linux" ]; then
+            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o "$STAGE/yt-dlp"
+            chmod +x "$STAGE/yt-dlp" "$STAGE/${{ matrix.exe_name }}"
+            curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz" -o /tmp/ffmpeg.tar.xz
+            tar -xf /tmp/ffmpeg.tar.xz -C /tmp
+            cp /tmp/ffmpeg-master-latest-linux64-lgpl/bin/ffmpeg "$STAGE/ffmpeg"
+            chmod +x "$STAGE/ffmpeg"
+          elif [ "${{ matrix.vpk_os }}" = "win" ]; then
+            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "$STAGE/yt-dlp.exe"
+            curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -o /tmp/ffmpeg.zip
+            unzip -q /tmp/ffmpeg.zip -d /tmp/ffmpeg-win
+            cp /tmp/ffmpeg-win/ffmpeg-master-latest-win64-lgpl/bin/ffmpeg.exe "$STAGE/ffmpeg.exe"
+          elif [ "${{ matrix.vpk_os }}" = "osx" ]; then
+            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "$STAGE/yt-dlp"
+            chmod +x "$STAGE/yt-dlp" "$STAGE/${{ matrix.exe_name }}"
+            brew install ffmpeg
+            cp "$(which ffmpeg)" "$STAGE/ffmpeg" || true
+          fi
+
+      - name: Download previous Velopack release from S3 (for delta patches)
+        shell: bash
+        env:
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -z "$S3_BUCKET" ] || [ -z "$S3_ACCESS_KEY_ID" ] || [ -z "$S3_SECRET_ACCESS_KEY" ]; then
+            echo "S3 credentials not configured; skipping delta download"
+            exit 0
+          fi
+          S3_LOC_ARGS=()
+          if [ -n "$S3_ENDPOINT" ]; then
+            S3_LOC_ARGS+=(--endpoint "$S3_ENDPOINT")
+          else
+            S3_LOC_ARGS+=(--region "$S3_REGION")
+          fi
+          vpk download s3 \
+            --outputDir ./Releases \
+            --bucket "$S3_BUCKET" \
+            --channel "${{ matrix.channel }}" \
+            --keyId "$S3_ACCESS_KEY_ID" \
+            --secret "$S3_SECRET_ACCESS_KEY" \
+            "${S3_LOC_ARGS[@]}" || echo "No prior S3 release found (first release)"
+
+      - name: Package with Velopack
+        shell: bash
+        run: |
+          vpk "[${{ matrix.vpk_os }}]" pack \
+            --packId TwirDesktop \
+            --packVersion "${{ steps.meta.outputs.version }}" \
+            --packDir ./target/velopack-stage \
+            --mainExe "${{ matrix.exe_name }}" \
+            --packTitle "Twir Desktop" \
+            --channel "${{ matrix.channel }}" \
+            --outputDir ./Releases
+
+      - name: Upload Velopack release to S3
+        shell: bash
+        env:
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -z "$S3_BUCKET" ] || [ -z "$S3_ACCESS_KEY_ID" ] || [ -z "$S3_SECRET_ACCESS_KEY" ]; then
+            echo "S3 credentials not configured; skipping S3 upload"
+            exit 0
+          fi
+          S3_LOC_ARGS=()
+          if [ -n "$S3_ENDPOINT" ]; then
+            S3_LOC_ARGS+=(--endpoint "$S3_ENDPOINT")
+          else
+            S3_LOC_ARGS+=(--region "$S3_REGION")
+          fi
+          vpk upload s3 \
+            --outputDir ./Releases \
+            --bucket "$S3_BUCKET" \
+            --channel "${{ matrix.channel }}" \
+            --keyId "$S3_ACCESS_KEY_ID" \
+            --secret "$S3_SECRET_ACCESS_KEY" \
+            "${S3_LOC_ARGS[@]}"
+
+      - name: Publish installers to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Releases/*Setup*
+            Releases/*.AppImage
+            Releases/*.dmg
+            Releases/*.pkg
+            Releases/*.zip
+            Releases/*.nupkg
+            Releases/releases.*.json
+          generate_release_notes: true

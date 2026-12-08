@@ -13,6 +13,9 @@ use discord_rich_presence::{DiscordIpc as _, DiscordIpcClient};
 use tokio::sync::watch;
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum drift (in seconds) of the computed track start timestamp before re-sending
+/// `SET_ACTIVITY` to Discord IPC (prevents hitting Discord's 5-per-20s IPC rate limit).
+const TIMESTAMP_DRIFT_TOLERANCE_SECS: i64 = 3;
 
 /// Normalized track metadata sent to Discord Rich Presence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +107,48 @@ impl DiscordRpcService {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedActivity {
+    title: String,
+    subtitle: String,
+    cover_url: Option<String>,
+    cover_tooltip: String,
+    track_url: Option<String>,
+    duration_ms: Option<i64>,
+    start_secs: Option<i64>,
+}
+
+impl PublishedActivity {
+    fn from_track(track: &PresenceTrack, timestamps: Option<(i64, i64)>) -> Self {
+        Self {
+            title: track.title.clone(),
+            subtitle: track.subtitle.clone(),
+            cover_url: track.cover_url.clone(),
+            cover_tooltip: track.cover_tooltip.clone(),
+            track_url: track.track_url.clone(),
+            duration_ms: track.duration_ms,
+            start_secs: timestamps.map(|(start, _)| start),
+        }
+    }
+
+    fn needs_update(&self, next: &Self) -> bool {
+        if self.title != next.title
+            || self.subtitle != next.subtitle
+            || self.cover_url != next.cover_url
+            || self.cover_tooltip != next.cover_tooltip
+            || self.track_url != next.track_url
+            || self.duration_ms != next.duration_ms
+        {
+            return true;
+        }
+        match (self.start_secs, next.start_secs) {
+            (Some(a), Some(b)) => (a - b).abs() > TIMESTAMP_DRIFT_TOLERANCE_SECS,
+            (None, None) => false,
+            _ => true,
+        }
+    }
+}
+
 fn run_rpc_thread(
     rx: std_mpsc::Receiver<RpcCmd>,
     status_tx: watch::Sender<DiscordRpcStatus>,
@@ -112,7 +157,7 @@ fn run_rpc_thread(
 ) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut desired_track: Option<PresenceTrack> = None;
-    let mut published_track: Option<PresenceTrack> = None;
+    let mut published: Option<PublishedActivity> = None;
 
     loop {
         if enabled && !app_id.trim().is_empty() {
@@ -121,7 +166,7 @@ fn run_rpc_thread(
                 if ipc.connect().is_ok() {
                     tracing::info!("connected to local Discord IPC");
                     client = Some(ipc);
-                    published_track = None;
+                    published = None;
                     let _ = status_tx.send(DiscordRpcStatus::Connected {
                         activity_summary: None,
                     });
@@ -130,30 +175,40 @@ fn run_rpc_thread(
                 }
             }
 
-            if let Some(ipc) = client.as_mut()
-                && published_track != desired_track
-            {
-                let result = match desired_track.as_ref() {
-                    Some(track) => push_track_activity(ipc, track),
-                    None => ipc.clear_activity().map_err(|e| e.to_string()),
+            if let Some(ipc) = client.as_mut() {
+                let next_snapshot = desired_track.as_ref().map(|track| {
+                    let ts = compute_timestamps(track.position_ms, track.duration_ms);
+                    (track, ts, PublishedActivity::from_track(track, ts))
+                });
+                let should_push = match (&published, &next_snapshot) {
+                    (None, None) => false,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (Some(prev), Some((_, _, next))) => prev.needs_update(next),
                 };
 
-                match result {
-                    Ok(()) => {
-                        published_track = desired_track.clone();
-                        let summary = desired_track
-                            .as_ref()
-                            .map(|t| format!("{} — {}", t.title, t.subtitle));
-                        let _ = status_tx.send(DiscordRpcStatus::Connected {
-                            activity_summary: summary,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "Discord IPC write failed; will reconnect");
-                        let _ = ipc.close();
-                        client = None;
-                        published_track = None;
-                        let _ = status_tx.send(DiscordRpcStatus::WaitingForDiscord);
+                if should_push {
+                    let result = match next_snapshot.as_ref() {
+                        Some((track, ts, _)) => push_track_activity(ipc, track, *ts),
+                        None => ipc.clear_activity().map_err(|e| e.to_string()),
+                    };
+
+                    match result {
+                        Ok(()) => {
+                            published = next_snapshot.as_ref().map(|(_, _, snap)| snap.clone());
+                            let summary = desired_track
+                                .as_ref()
+                                .map(|t| format!("{} — {}", t.title, t.subtitle));
+                            let _ = status_tx.send(DiscordRpcStatus::Connected {
+                                activity_summary: summary,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "Discord IPC write failed; will reconnect");
+                            let _ = ipc.close();
+                            client = None;
+                            published = None;
+                            let _ = status_tx.send(DiscordRpcStatus::WaitingForDiscord);
+                        }
                     }
                 }
             }
@@ -162,7 +217,7 @@ fn run_rpc_thread(
                 let _ = ipc.clear_activity();
                 let _ = ipc.close();
             }
-            published_track = None;
+            published = None;
             let status = if !enabled {
                 DiscordRpcStatus::Disabled
             } else {
@@ -185,7 +240,7 @@ fn run_rpc_thread(
                     {
                         let _ = ipc.clear_activity();
                         let _ = ipc.close();
-                        published_track = None;
+                        published = None;
                     }
                 }
                 RpcCmd::SetTrack(track) => {
@@ -204,7 +259,11 @@ fn run_rpc_thread(
     }
 }
 
-fn push_track_activity(ipc: &mut DiscordIpcClient, track: &PresenceTrack) -> Result<(), String> {
+fn push_track_activity(
+    ipc: &mut DiscordIpcClient,
+    track: &PresenceTrack,
+    timestamps: Option<(i64, i64)>,
+) -> Result<(), String> {
     let details = clamp_discord_field(&track.title, 128);
     let state = clamp_discord_field(&track.subtitle, 128);
     let tooltip = clamp_discord_field(&track.cover_tooltip, 128);
@@ -216,7 +275,7 @@ fn push_track_activity(ipc: &mut DiscordIpcClient, track: &PresenceTrack) -> Res
         .details(&details)
         .state(&state);
 
-    if let Some((start_secs, end_secs)) = compute_timestamps(track.position_ms, track.duration_ms) {
+    if let Some((start_secs, end_secs)) = timestamps {
         activity = activity.timestamps(Timestamps::new().start(start_secs).end(end_secs));
     }
 
@@ -283,5 +342,24 @@ mod tests {
         let (start, end) = compute_timestamps(Some(30_000), Some(180_000)).unwrap_or((0, 0));
         assert!(end - start >= 179 && end - start <= 181);
         assert!(compute_timestamps(Some(0), Some(0)).is_none());
+    }
+
+    #[test]
+    fn published_activity_ignores_small_timestamp_jitter_but_detects_seeks() {
+        let track = PresenceTrack {
+            title: "Doomed".to_owned(),
+            subtitle: "Requested by Viewer".to_owned(),
+            cover_url: Some("https://i.ytimg.com/vi/abc/hqdefault.jpg".to_owned()),
+            cover_tooltip: "Twir Song Requests".to_owned(),
+            track_url: Some("https://youtu.be/abc".to_owned()),
+            position_ms: Some(10_000),
+            duration_ms: Some(240_000),
+        };
+        let a = PublishedActivity::from_track(&track, Some((1_700_000_000, 1_700_000_240)));
+        let b = PublishedActivity::from_track(&track, Some((1_700_000_002, 1_700_000_242)));
+        let seeked = PublishedActivity::from_track(&track, Some((1_700_000_015, 1_700_000_255)));
+
+        assert!(!a.needs_update(&b));
+        assert!(a.needs_update(&seeked));
     }
 }

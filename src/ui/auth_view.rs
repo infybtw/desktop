@@ -1,25 +1,23 @@
-//! Twir Beta-styled OAuth 2.0 PKCE sign-in card.
+//! Twir Dashboard Beta OAuth 2.0 PKCE sign-in card.
 
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-use super::{TwirDesktopApp, theme};
+use super::TwirDesktopApp;
+use super::components::{BtnVariant, action_btn, beta_input};
+use super::theme::{self, RADIUS_LG, RADIUS_MD};
 
 impl TwirDesktopApp {
     pub(crate) fn render_auth_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
-            .w(px(460.))
+            .w(px(420.))
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
-            .rounded_lg()
+            .rounded(RADIUS_LG)
             .bg(theme::bg_card())
-            .border_1()
-            .border_color(theme::border_subtle())
             .child(
                 div()
                     .flex()
@@ -37,13 +35,13 @@ impl TwirDesktopApp {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::ink_primary())
-                                    .child("Sign in to Twir Desktop"),
+                                    .child("Sign in to Twir"),
                             )
                             .child(div().text_xs().text_color(theme::ink_muted()).child(
-                                "Control Song Requests and broadcast Discord Listening status.",
+                                "Native YouTube Song Requests, global hotkeys, and Discord Listening status.",
                             )),
                     ),
             );
@@ -54,37 +52,41 @@ impl TwirDesktopApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             div()
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::ink_muted())
                                 .child("Twir Origin"),
                         )
-                        .child(Input::new(&self.origin_input)),
+                        .child(beta_input(&self.origin_input)),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
-                            div().text_xs().text_color(theme::ink_muted()).child(
-                                "Public OAuth Client ID (callback: http://127.0.0.1/callback)",
-                            ),
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_muted())
+                                .child(
+                                    "Public OAuth Client ID (callback: http://127.0.0.1/callback)",
+                                ),
                         )
-                        .child(Input::new(&self.client_id_input)),
+                        .child(beta_input(&self.client_id_input)),
                 );
         }
 
         card = card
             .children(self.auth_error.as_ref().map(|err| {
                 div()
-                    .p_3()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded(RADIUS_MD)
                     .bg(theme::status_danger_bg())
-                    .border_1()
-                    .border_color(theme::status_danger())
                     .text_xs()
                     .text_color(theme::status_danger_text())
                     .child(err.clone())
@@ -95,32 +97,33 @@ impl TwirDesktopApp {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .pt_1()
-                    .child(
-                        Button::new("oauth-sign-in")
-                            .primary()
-                            .label(if self.auth_busy {
-                                "Waiting for browser consent..."
-                            } else {
-                                "Sign in with Twir"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_oauth_sign_in(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("oauth-toggle-advanced")
-                            .ghost()
-                            .label(if self.auth_show_advanced {
-                                "Hide advanced"
-                            } else {
-                                "Custom OAuth / Origin"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.auth_show_advanced = !this.auth_show_advanced;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(action_btn(
+                        "oauth-sign-in",
+                        BtnVariant::Primary,
+                        Some("external-link"),
+                        if self.auth_busy {
+                            "Waiting for browser..."
+                        } else {
+                            "Sign in with Twir"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.start_oauth_sign_in(cx);
+                        }),
+                    ))
+                    .child(action_btn(
+                        "oauth-toggle-advanced",
+                        BtnVariant::Ghost,
+                        None,
+                        if self.auth_show_advanced {
+                            "Hide advanced"
+                        } else {
+                            "Custom OAuth / Origin"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.auth_show_advanced = !this.auth_show_advanced;
+                            cx.notify();
+                        }),
+                    )),
             );
 
         div()

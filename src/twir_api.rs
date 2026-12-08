@@ -82,22 +82,6 @@ pub enum SongRequestMode {
     Spotify,
 }
 
-impl SongRequestMode {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Youtube => "YouTube",
-            Self::Spotify => "Spotify",
-        }
-    }
-
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::Youtube => Self::Spotify,
-            Self::Spotify => Self::Youtube,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct QueueItem {
     pub id: String,
@@ -123,6 +107,60 @@ pub struct PlaybackState {
 #[derive(Debug, Deserialize)]
 struct CurrentSongResponse {
     current: Option<PlaybackState>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayNextResponse {
+    started: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackPlaylistSettings {
+    pub enabled: bool,
+    pub shuffle: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FallbackPlaylistItem {
+    pub id: Uuid,
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub duration_seconds: i64,
+    pub thumbnail_url: String,
+    pub position: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FallbackPlaylistView {
+    pub settings: FallbackPlaylistSettings,
+    pub items: Vec<FallbackPlaylistItem>,
+    pub total: u64,
+    pub total_items: u64,
+    pub total_duration_seconds: u64,
+    pub video_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackPlaylistSearchItem {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub duration_seconds: i64,
+    pub thumbnail_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FallbackPlaylistSearchResponse {
+    items: Vec<FallbackPlaylistSearchItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FallbackPlaylistAddResult {
+    pub added: Vec<FallbackPlaylistItem>,
+    pub skipped_duplicates: usize,
+    pub failed_queries: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +619,108 @@ impl TwirClient {
         .await
     }
 
+    /// Starts the next viewer queue track or falls back to the enabled fallback playlist.
+    pub async fn song_requests_play_next(&self) -> Result<bool, ApiError> {
+        let res: PlayNextResponse = self
+            .authed_request(Method::POST, "/v1/song-requests/play-next", None::<&()>)
+            .await?;
+        Ok(res.started)
+    }
+
+    pub async fn song_requests_playlist(
+        &self,
+        page: usize,
+        per_page: usize,
+        search: Option<&str>,
+    ) -> Result<FallbackPlaylistView, ApiError> {
+        let mut path = format!("/v1/song-requests/playlist?page={page}&per_page={per_page}");
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+            path.push_str("&search=");
+            path.push_str(&encoded);
+        }
+        self.authed_request(Method::GET, &path, None::<&()>).await
+    }
+
+    pub async fn update_song_requests_playlist_settings(
+        &self,
+        settings: FallbackPlaylistSettings,
+    ) -> Result<FallbackPlaylistSettings, ApiError> {
+        self.authed_request(
+            Method::PUT,
+            "/v1/song-requests/playlist/settings",
+            Some(&settings),
+        )
+        .await
+    }
+
+    pub async fn song_requests_playlist_add(
+        &self,
+        queries: &[String],
+        tracks: &[FallbackPlaylistSearchItem],
+    ) -> Result<FallbackPlaylistAddResult, ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            queries: &'a [String],
+            tracks: &'a [FallbackPlaylistSearchItem],
+        }
+        self.authed_request(
+            Method::POST,
+            "/v1/song-requests/playlist/items",
+            Some(&Body { queries, tracks }),
+        )
+        .await
+    }
+
+    pub async fn song_requests_playlist_delete_item(&self, item_id: Uuid) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::DELETE,
+                &format!("/v1/song-requests/playlist/items/{item_id}"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_playlist_clear(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::DELETE,
+                "/v1/song-requests/playlist/items",
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_playlist_play_item(&self, item_id: Uuid) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                &format!("/v1/song-requests/playlist/items/{item_id}/play"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_playlist_search(
+        &self,
+        query: &str,
+    ) -> Result<Vec<FallbackPlaylistSearchItem>, ApiError> {
+        let encoded =
+            url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect::<String>();
+        let res: FallbackPlaylistSearchResponse = self
+            .authed_request(
+                Method::GET,
+                &format!("/v1/song-requests/playlist/search?q={encoded}"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(res.items)
+    }
+
     /// Public Now Playing lookup across Spotify, Last.fm, VK, and Trula for `channel_id`.
     pub async fn now_playing(&self, channel_id: Uuid) -> Result<Option<NowPlayingTrack>, ApiError> {
         let origin = self
@@ -717,8 +857,35 @@ impl TwirClient {
         Ok(None)
     }
 
+    /// Downloads a YouTube video's highest clean thumbnail (`maxresdefault.jpg` first, falling
+    /// back to `hqdefault.jpg` cropped to remove YouTube's 4:3 black letterbox bars) plus its
+    /// extracted dark ambient tint.
+    pub async fn fetch_youtube_thumbnail_with_ambient(
+        &self,
+        video_id: &str,
+    ) -> Option<(Arc<gpui_kit::Image>, Option<gpui_kit::Hsla>)> {
+        let maxres = format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg");
+        if let Some(res) = self.fetch_gpui_image_with_ambient(&maxres, false).await {
+            return Some(res);
+        }
+        let hq = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+        self.fetch_gpui_image_with_ambient(&hq, true).await
+    }
+
     /// Downloads a remote PNG/JPEG/WebP image into a GPUI `Image` for native rendering.
     pub async fn fetch_gpui_image(&self, url: &str) -> Option<Arc<gpui_kit::Image>> {
+        self.fetch_gpui_image_with_ambient(url, false)
+            .await
+            .map(|(img, _)| img)
+    }
+
+    /// Downloads a remote image and extracts a soft dark ambient tint from its center region.
+    /// When `crop_letterbox` is true, strips top/bottom 12.5% black bars from YouTube 4:3 thumbnails.
+    pub async fn fetch_gpui_image_with_ambient(
+        &self,
+        url: &str,
+        crop_letterbox: bool,
+    ) -> Option<(Arc<gpui_kit::Image>, Option<gpui_kit::Hsla>)> {
         let resp = self.http.get(url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
@@ -731,8 +898,88 @@ impl TwirClient {
             .to_lowercase();
         let bytes = resp.bytes().await.ok()?.to_vec();
         let format = detect_image_format(&content_type, &bytes)?;
-        Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
+        let ambient = extract_ambient_tint(&bytes);
+        let final_bytes = if crop_letterbox && format == gpui_kit::ImageFormat::Jpeg {
+            crop_youtube_letterbox_jpeg(&bytes).unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        Some((
+            Arc::new(gpui_kit::Image::from_bytes(format, final_bytes)),
+            ambient,
+        ))
     }
+}
+
+/// Crops the 45px top & bottom black letterbox bars from YouTube's 480×360 `hqdefault.jpg`.
+fn crop_youtube_letterbox_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || (w * 3 != h * 4) {
+        return None;
+    }
+    let bar = h / 8;
+    let cropped = img.crop_imm(0, bar, w, h.saturating_sub(bar * 2));
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88);
+    encoder.encode_image(&cropped).ok()?;
+    Some(out)
+}
+
+/// Samples the center region of a JPEG thumbnail and computes a muted dark Cinema backdrop tint.
+fn extract_ambient_tint(bytes: &[u8]) -> Option<gpui_kit::Hsla> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return None;
+    }
+
+    let x0 = w / 6;
+    let x1 = w - w / 6;
+    let y0 = h / 5;
+    let y1 = h - h / 5;
+    let step_x = ((x1 - x0) / 24).max(1);
+    let step_y = ((y1 - y0) / 24).max(1);
+
+    let (mut r_sum, mut g_sum, mut b_sum, mut weight_sum) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = img.get_pixel(x, y);
+            let r = f64::from(p[0]);
+            let g = f64::from(p[1]);
+            let b = f64::from(p[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = (max_c - min_c) / 255.0;
+            // Weight colorful pixels slightly higher while ignoring near-black pixels.
+            if max_c > 18.0 {
+                let weight = 0.35 + chroma * 1.65;
+                r_sum += r * weight;
+                g_sum += g * weight;
+                b_sum += b * weight;
+                weight_sum += weight;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if weight_sum <= 0.0 {
+        return None;
+    }
+
+    let r = (r_sum / weight_sum).clamp(0.0, 255.0) as u8;
+    let g = (g_sum / weight_sum).clamp(0.0, 255.0) as u8;
+    let b = (b_sum / weight_sum).clamp(0.0, 255.0) as u8;
+    let rgb_u32 = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    let mut hsla: gpui_kit::Hsla = gpui_kit::rgb(rgb_u32).into();
+    // Clamp into a refined dark ambient backdrop range so white lyrics stay effortlessly legible.
+    hsla.s = hsla.s.clamp(0.08, 0.34);
+    hsla.l = hsla.l.clamp(0.15, 0.22);
+    hsla.a = 1.0;
+    Some(hsla)
 }
 
 fn detect_image_format(content_type: &str, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {

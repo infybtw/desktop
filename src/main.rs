@@ -3,7 +3,9 @@
 mod config;
 mod discord_rpc;
 mod hotkeys;
+mod lyrics;
 mod oauth;
+mod overlay_server;
 mod player;
 mod twir_api;
 mod ui;
@@ -47,7 +49,7 @@ fn main() {
 
     let app_rt = Arc::clone(&rt);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::theme::apply_beta_theme(cx);

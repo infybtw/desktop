@@ -51,24 +51,6 @@ pub enum PresenceSource {
     NowPlaying,
 }
 
-impl PresenceSource {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (SR -> Now Playing)",
-            Self::SongRequests => "Song Requests only",
-            Self::NowPlaying => "Twir Now Playing only",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::SongRequests,
-            Self::SongRequests => Self::NowPlaying,
-            Self::NowPlaying => Self::Auto,
-        }
-    }
-}
-
 /// Cached profile metadata for the signed-in Twir user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedUserProfile {

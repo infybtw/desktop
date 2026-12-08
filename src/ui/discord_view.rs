@@ -1,30 +1,45 @@
-//! Twir Beta-styled Discord Rich Presence & App/Velopack Update pages.
+//! Twir Dashboard Beta Discord Rich Presence & App Settings screens.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
+use crate::config::PresenceSource;
+use crate::discord_rpc::DiscordRpcStatus;
 use crate::updater::UpdateStatus;
 
-use super::{NavTab, TwirDesktopApp, theme};
+use super::components::{
+    BadgeTone, BtnVariant, action_btn, action_btn_sm, beta_input, lucide, pill_badge,
+    section_panel, segment_btn, segmented_track, toggle_switch,
+};
+use super::theme::{self, RADIUS_SM};
+use super::{NavTab, TwirDesktopApp};
 
 impl TwirDesktopApp {
     pub(crate) fn render_discord_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.render_beta_page_header(
-            "Discord Rich Presence",
-            "Cross-platform local Discord IPC (Windows, macOS, Linux) with Listening status and live progress bar.",
-            None,
+        let header = self.render_page_header(
+            "Discord Presence",
+            "Broadcast live Listening status and progress bar directly over local Discord IPC.",
             Some(
-                Button::new("save-discord-settings")
-                    .primary()
-                    .label("Save Settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                action_btn(
+                    "save-discord-settings",
+                    BtnVariant::Primary,
+                    Some("check"),
+                    "Save Settings",
+                    cx.listener(|this, _, _, cx| {
                         this.save_discord_and_app_settings(cx);
-                    }))
-                    .into_any_element(),
+                    }),
+                )
+                .into_any_element(),
             ),
         );
+
+        let rpc_enabled = self.config.discord_rpc_enabled;
+        let rpc_tone = match &self.discord_status {
+            DiscordRpcStatus::Connected { .. } => BadgeTone::Success,
+            DiscordRpcStatus::Disabled => BadgeTone::Neutral,
+            _ => BadgeTone::Warning,
+        };
+
+        let source = self.config.presence_source;
 
         div()
             .flex_1()
@@ -37,158 +52,210 @@ impl TwirDesktopApp {
                 div()
                     .id("discord-rpc-scroll")
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .px_6()
-                    .py_5()
+                    .pt_5()
+                    .pb_6()
                     .overflow_y_scroll()
                     .children(self.render_banner())
                     .child(
-                        beta_section("Presence Status").child(
+                        section_panel(
+                            "Listening Status",
+                            Some("Uses the bundled Twir Discord application over local IPC."),
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(pill_badge(self.discord_status.label(), rpc_tone, true))
+                                    .child(toggle_switch(
+                                        "discord-rpc-enabled",
+                                        rpc_enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let next = !rpc_enabled;
+                                            this.config.discord_rpc_enabled = next;
+                                            let _ = this.store.save_config(&this.config);
+                                            this.discord.configure(
+                                                next,
+                                                this.config.resolved_discord_app_id(),
+                                            );
+                                            this.reconcile_discord_presence();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .into_any_element(),
+                            ),
+                        )
+                        .child(
                             div()
                                 .p_4()
                                 .flex()
-                                .flex_col()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
                                 .gap_4()
                                 .child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
+                                        .gap_0p5()
                                         .child(
-                                            Switch::new("discord-rpc-enabled")
-                                                .label("Enable Discord Listening Status")
-                                                .checked(self.config.discord_rpc_enabled)
-                                                .on_click(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
-                                                        this.config.discord_rpc_enabled = *checked;
-                                                        let _ =
-                                                            this.store.save_config(&this.config);
-                                                        this.discord.configure(
-                                                            *checked,
-                                                            this.config.resolved_discord_app_id(),
-                                                        );
-                                                        this.reconcile_discord_presence();
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::ink_primary())
+                                                .child("Track Source"),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::ink_muted())
-                                                .child(self.discord_status.label()),
+                                                .child("Choose which music feed drives your Discord activity."),
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(theme::ink_primary())
-                                                        .child("Track Source"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme::ink_muted())
-                                                        .child(
-                                                            self.config.presence_source.label(),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("cycle-presence-source")
-                                                .label("Cycle Source")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.config.presence_source =
-                                                        this.config.presence_source.next();
-                                                    let _ = this.store.save_config(&this.config);
-                                                    this.reconcile_discord_presence();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                    segmented_track()
+                                        .child(segment_btn(
+                                            "src-auto",
+                                            None,
+                                            "Auto",
+                                            source == PresenceSource::Auto,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.config.presence_source = PresenceSource::Auto;
+                                                let _ = this.store.save_config(&this.config);
+                                                this.reconcile_discord_presence();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(segment_btn(
+                                            "src-sr",
+                                            None,
+                                            "Song Requests",
+                                            source == PresenceSource::SongRequests,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.config.presence_source =
+                                                    PresenceSource::SongRequests;
+                                                let _ = this.store.save_config(&this.config);
+                                                this.reconcile_discord_presence();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(segment_btn(
+                                            "src-np",
+                                            None,
+                                            "Now Playing",
+                                            source == PresenceSource::NowPlaying,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.config.presence_source =
+                                                    PresenceSource::NowPlaying;
+                                                let _ = this.store.save_config(&this.config);
+                                                this.reconcile_discord_presence();
+                                                cx.notify();
+                                            }),
+                                        )),
                                 ),
                         ),
                     )
                     .child(
-                        beta_section("Twir Now Playing Channel (Spotify / Last.fm / VK / Trula)")
-                            .child(
-                                div()
-                                    .p_4()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .child(
-                                        div().text_xs().text_color(theme::ink_muted()).child(
-                                            "Auto-filled from your signed-in profile when available, or enter your Channel UUID / Twitch numeric user ID.",
-                                        ),
-                                    )
-                                    .child(Input::new(&self.channel_id_input))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .child(Input::new(&self.platform_id_input)),
-                                            )
-                                            .child(
-                                                Button::new("resolve-twitch-channel")
-                                                    .label("Resolve Twitch ID")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.resolve_twitch_channel(cx);
-                                                    })),
-                                            ),
-                                    ),
-                            ),
+                        section_panel(
+                            "Twir Now Playing Channel",
+                            Some("Used for Spotify, Last.fm, VK, and Trula track fallback."),
+                            None,
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(beta_input(&self.channel_id_input))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(beta_input(&self.platform_id_input)),
+                                        )
+                                        .child(action_btn(
+                                            "resolve-twitch-channel",
+                                            BtnVariant::Secondary,
+                                            Some("external-link"),
+                                            "Resolve Twitch ID",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.resolve_twitch_channel(cx);
+                                            }),
+                                        )),
+                                ),
+                        ),
                     ),
             )
     }
 
     pub(crate) fn render_app_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
+        let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
+
         let ytdlp_label = match &self.audio_snapshot.ytdlp_path {
-            Some(path) => format!("yt-dlp: {}", path.display()),
-            None => "yt-dlp: not found — click Install below".to_owned(),
+            Some(path) => path.display().to_string(),
+            None => "Not installed — click Install / Update yt-dlp above".to_owned(),
         };
         let ffmpeg_label = match &self.audio_snapshot.ffmpeg_path {
-            Some(path) => format!("ffmpeg: {}", path.display()),
-            None => {
-                "ffmpeg: not found (bundled automatically in Velopack release builds)".to_owned()
-            }
+            Some(path) => path.display().to_string(),
+            None => "Not found (bundled automatically in release builds)".to_owned(),
         };
 
         let update_available = matches!(self.update_status, UpdateStatus::Available { .. });
+        let overlay_url = self
+            .overlay
+            .overlay_url()
+            .unwrap_or_else(|| "Starting local overlay server...".to_owned());
+        let video_only_url = self
+            .overlay
+            .video_only_url()
+            .unwrap_or_else(|| "Starting local overlay server...".to_owned());
+        let lyrics_only_url = self
+            .overlay
+            .lyrics_only_url()
+            .unwrap_or_else(|| "Starting local overlay server...".to_owned());
+        let overlay_viewers = self.overlay.viewer_count();
+        let (overlay_badge_label, overlay_badge_tone) = if overlay_viewers > 0 {
+            (
+                format!("{overlay_viewers} connected in OBS"),
+                BadgeTone::Success,
+            )
+        } else if self.overlay.overlay_url().is_some() {
+            ("Ready for OBS".to_owned(), BadgeTone::Accent)
+        } else {
+            ("Starting...".to_owned(), BadgeTone::Neutral)
+        };
 
-        let header = self.render_beta_page_header(
-            "App & Updates",
-            "Manage your Twir OAuth session, native audio backend, and Velopack S3 auto-updates.",
-            None,
+        let header = self.render_page_header(
+            "Settings",
+            "Account session, OBS video overlay, native media engine, and updates.",
             Some(
-                Button::new("save-app-settings")
-                    .primary()
-                    .label("Save Settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                action_btn(
+                    "save-app-settings",
+                    BtnVariant::Primary,
+                    Some("check"),
+                    "Save Settings",
+                    cx.listener(|this, _, _, cx| {
                         this.save_discord_and_app_settings(cx);
-                    }))
-                    .into_any_element(),
+                    }),
+                )
+                .into_any_element(),
             ),
         );
 
         let account_desc = if let Some(prof) = &self.profile {
             format!(
-                "Signed in as {} (@{}) on {}",
+                "Signed in as {} (@{}) · {}",
                 prof.display_name,
                 prof.login,
                 self.config.normalized_origin()
@@ -210,146 +277,289 @@ impl TwirDesktopApp {
                 div()
                     .id("app-settings-scroll")
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .px_6()
-                    .py_5()
+                    .pt_5()
+                    .pb_6()
                     .overflow_y_scroll()
                     .children(self.render_banner())
                     .child(
-                        beta_section("Twir OAuth Session").child(
-                            div()
-                                .p_4()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::ink_muted())
-                                        .child(account_desc),
+                        section_panel(
+                            "Twir OAuth Session",
+                            Some("Authenticated via public PKCE loopback flow."),
+                            Some(if self.signed_in {
+                                action_btn_sm(
+                                    "sign-out-btn",
+                                    BtnVariant::Danger,
+                                    Some("log-out"),
+                                    "Sign Out",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sign_out(cx);
+                                    }),
                                 )
-                                .child(if self.signed_in {
-                                    Button::new("sign-out-btn")
-                                        .danger()
-                                        .label("Sign Out & Revoke")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sign_out(cx);
-                                        }))
-                                } else {
-                                    Button::new("go-login-btn")
-                                        .primary()
-                                        .label("Go to Sign In")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.active_tab = NavTab::SongRequests;
-                                            cx.notify();
-                                        }))
-                                }),
+                                .into_any_element()
+                            } else {
+                                action_btn_sm(
+                                    "go-login-btn",
+                                    BtnVariant::Primary,
+                                    None,
+                                    "Sign In",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_tab = NavTab::SongRequests;
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element()
+                            }),
+                        )
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme::ink_secondary())
+                                .child(account_desc),
                         ),
                     )
                     .child(
-                        beta_section("Native YouTube Media Engine (yt-dlp + ffmpeg + Rodio)")
-                            .child(
-                                div()
-                                    .p_4()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::ink_muted())
-                                                    .child(ytdlp_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::ink_muted())
-                                                    .child(ffmpeg_label),
-                                            ),
-                                    )
-                                    .child(Input::new(&self.ytdlp_path_input))
-                                    .child(
-                                        div().flex().items_center().gap_2().child(
-                                            Button::new("install-ytdlp-btn")
-                                                .label(if self.ytdlp_installing {
-                                                    "Downloading yt-dlp..."
-                                                } else {
-                                                    "Install / Update Managed yt-dlp"
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.install_managed_ytdlp(cx);
-                                                })),
-                                        ),
-                                    ),
+                        section_panel(
+                            "OBS Video Overlay",
+                            Some("Add as a Browser Source in OBS to display muted video synced with desktop audio."),
+                            Some(
+                                pill_badge(overlay_badge_label, overlay_badge_tone, true)
+                                    .into_any_element(),
                             ),
-                    )
-                    .child(
-                        beta_section("Velopack Auto-Updates").child(
+                        )
+                        .child(
                             div()
                                 .p_4()
                                 .flex()
                                 .flex_col()
                                 .gap_3()
-                                .child(div().text_xs().text_color(theme::ink_muted()).child(
-                                    if self.config.resolved_update_feed_url().is_empty() {
-                                        "Auto-update feed is not configured in this build."
-                                            .to_owned()
-                                    } else {
-                                        self.update_status.label()
-                                    },
+                                .child(overlay_url_row(
+                                    "copy-obs-full-url",
+                                    "Video + Track Card",
+                                    &overlay_url,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_overlay_url(false, cx);
+                                    }),
+                                ))
+                                .child(overlay_url_row(
+                                    "copy-obs-video-url",
+                                    "Video Only (Frameless)",
+                                    &video_only_url,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_overlay_url(true, cx);
+                                    }),
+                                ))
+                                .child(overlay_url_row(
+                                    "copy-obs-lyrics-url",
+                                    "Synced Lyrics Only (Transparent)",
+                                    &lyrics_only_url,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_lyrics_overlay_url(cx);
+                                    }),
                                 ))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
+                                        .text_xs()
+                                        .text_color(theme::ink_muted())
                                         .child(
-                                            Button::new("check-updates-btn")
-                                                .label("Check for Updates")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.check_velopack_updates(cx);
-                                                })),
-                                        )
-                                        .children(update_available.then(|| {
-                                            Button::new("apply-update-btn")
-                                                .primary()
-                                                .label("Download & Restart")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.apply_velopack_update(cx);
-                                                }))
-                                        })),
+                                            "Tip: Set Browser Source to 640×360 (16:9). Audio stays in Twir Desktop so OBS never echoes.",
+                                        ),
                                 ),
+                        ),
+                    )
+                    .child(
+                        section_panel(
+                            "Native Media Engine",
+                            Some("Streams YouTube audio & video directly through yt-dlp, ffmpeg, and Rodio."),
+                            Some(
+                                action_btn_sm(
+                                    "install-ytdlp-btn",
+                                    BtnVariant::Secondary,
+                                    Some("download"),
+                                    if self.ytdlp_installing {
+                                        "Downloading..."
+                                    } else {
+                                        "Install / Update yt-dlp"
+                                    },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.install_managed_ytdlp(cx);
+                                    }),
+                                )
+                                .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(binary_status_row("yt-dlp", &ytdlp_label, ytdlp_ok))
+                                .child(binary_status_row("ffmpeg", &ffmpeg_label, ffmpeg_ok))
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::ink_muted())
+                                                .child("Custom yt-dlp path (optional)"),
+                                        )
+                                        .child(beta_input(&self.ytdlp_path_input)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        section_panel(
+                            "App Updates",
+                            Some("Automatic delta updates powered by Velopack."),
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(action_btn_sm(
+                                        "check-updates-btn",
+                                        BtnVariant::Secondary,
+                                        Some("refresh-cw"),
+                                        "Check for Updates",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.check_velopack_updates(cx);
+                                        }),
+                                    ))
+                                    .children(update_available.then(|| {
+                                        action_btn_sm(
+                                            "apply-update-btn",
+                                            BtnVariant::Primary,
+                                            Some("download"),
+                                            "Download & Restart",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.apply_velopack_update(cx);
+                                            }),
+                                        )
+                                    }))
+                                    .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme::ink_secondary())
+                                .child(if self.config.resolved_update_feed_url().is_empty() {
+                                    "Auto-update feed is not configured in this build.".to_owned()
+                                } else {
+                                    self.update_status.label()
+                                }),
                         ),
                     ),
             )
     }
 }
 
-fn beta_section(title: &str) -> Div {
+fn overlay_url_row(
+    id: &'static str,
+    label: &'static str,
+    url: &str,
+    on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
         .w_full()
         .flex()
         .flex_col()
-        .rounded_lg()
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
+        .gap_1p5()
         .child(
             div()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::ink_primary())
-                .child(title.to_owned()),
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.))
+                        .px_2p5()
+                        .rounded(RADIUS_SM)
+                        .bg(theme::bg_muted())
+                        .flex()
+                        .items_center()
+                        .font_family(theme::mono_font())
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .truncate()
+                        .child(url.to_owned()),
+                )
+                .child(action_btn_sm(
+                    id,
+                    BtnVariant::Secondary,
+                    Some("copy"),
+                    "Copy",
+                    on_copy,
+                )),
+        )
+}
+
+fn binary_status_row(name: &str, path_label: &str, ok: bool) -> Div {
+    div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded(RADIUS_SM)
+        .bg(theme::bg_muted())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(lucide(
+                    if ok { "check" } else { "x" },
+                    13.,
+                    if ok {
+                        theme::status_success_text()
+                    } else {
+                        theme::status_warning_text()
+                    },
+                ))
+                .child(
+                    div()
+                        .font_family(theme::mono_font())
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_primary())
+                        .child(name.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_right()
+                .font_family(theme::mono_font())
+                .text_xs()
+                .text_color(theme::ink_muted())
+                .truncate()
+                .child(path_label.to_owned()),
         )
 }

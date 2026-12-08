@@ -1,4 +1,4 @@
-//! Twir Beta Dashboard design tokens (mirrors `web/layers/dashboard/assets/css/dashboard-beta.css`).
+//! Twir Dashboard Beta design tokens (1:1 with `web/layers/dashboard/assets/css/dashboard-beta.css`).
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -20,35 +20,71 @@ pub const TWIR_LOGO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" fi
   </defs>
 </svg>"##;
 
-// Surfaces
+pub fn ui_font() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        ".AppleSystemUIFont"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Segoe UI Variable"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Adwaita Sans"
+    }
+}
+
+pub fn mono_font() -> &'static str {
+    "JetBrains Mono"
+}
+
+// Radii (exact Twir Dashboard Beta scale: --radius 4px, --beta-radius-md 6px, --beta-radius-lg 8px)
+pub const RADIUS_SM: Pixels = px(4.);
+pub const RADIUS_MD: Pixels = px(6.);
+pub const RADIUS_LG: Pixels = px(8.);
+
+// Surfaces (exact Twir Dashboard Beta neutral dark tokens)
 pub fn bg_canvas() -> Hsla {
     rgb(0x111111).into()
 }
+pub fn bg_rail() -> Hsla {
+    rgb(0x171717).into()
+}
 pub fn bg_card() -> Hsla {
+    rgb(0x171717).into()
+}
+pub fn bg_dock() -> Hsla {
     rgb(0x171717).into()
 }
 pub fn bg_muted() -> Hsla {
     rgb(0x1f1f1f).into()
 }
-pub fn bg_popover() -> Hsla {
+pub fn bg_elevated() -> Hsla {
     rgb(0x262626).into()
 }
-pub fn bg_accent_hover() -> Hsla {
-    Hsla::from(rgb(0x262626)).opacity(0.45)
+pub fn bg_hover() -> Hsla {
+    Hsla::from(rgb(0x262626)).opacity(0.25)
 }
-
-// Borders
-pub fn border_subtle() -> Hsla {
+pub fn bg_active_row() -> Hsla {
+    Hsla::from(rgb(0x1f1f1f)).opacity(0.6)
+}
+pub fn bg_input() -> Hsla {
     rgb(0x1f1f1f).into()
 }
-pub fn border_popover() -> Hsla {
-    rgb(0x2e2e2e).into()
+
+// Borders (exact Twir Beta tokens)
+pub fn border_hairline() -> Hsla {
+    rgb(0x1f1f1f).into()
 }
 pub fn border_control() -> Hsla {
     Hsla::from(rgb(0xffffff)).opacity(0.14)
 }
+pub fn border_popover() -> Hsla {
+    rgb(0x2e2e2e).into()
+}
 
-// Ink
+// Ink hierarchy (exact Twir Beta tokens)
 pub fn ink_primary() -> Hsla {
     rgb(0xffffff).into()
 }
@@ -59,7 +95,7 @@ pub fn ink_muted() -> Hsla {
     rgb(0x949494).into()
 }
 
-// Brand & Status
+// Brand & semantic accents (exact Twir Beta tokens)
 pub fn primary() -> Hsla {
     rgb(0x2f6feb).into()
 }
@@ -69,6 +105,13 @@ pub fn primary_hover() -> Hsla {
 pub fn primary_active() -> Hsla {
     rgb(0x255ec9).into()
 }
+pub fn primary_soft_bg() -> Hsla {
+    Hsla::from(rgb(0x2f6feb)).opacity(0.14)
+}
+pub fn primary_soft_text() -> Hsla {
+    rgb(0x9dc0ff).into()
+}
+
 pub fn status_success() -> Hsla {
     rgb(0x53f91e).into()
 }
@@ -78,6 +121,7 @@ pub fn status_success_bg() -> Hsla {
 pub fn status_success_text() -> Hsla {
     rgb(0xe8ffe2).into()
 }
+
 pub fn status_warning() -> Hsla {
     rgb(0xf59e0b).into()
 }
@@ -87,9 +131,11 @@ pub fn status_warning_bg() -> Hsla {
 pub fn status_warning_text() -> Hsla {
     rgb(0xfde68a).into()
 }
+
 pub fn status_live() -> Hsla {
     rgb(0xff453a).into()
 }
+
 pub fn status_danger() -> Hsla {
     rgb(0xd92623).into()
 }
@@ -99,40 +145,47 @@ pub fn status_danger_bg() -> Hsla {
 pub fn status_danger_text() -> Hsla {
     rgb(0xf87171).into()
 }
-pub fn status_accent_bg() -> Hsla {
-    Hsla::from(rgb(0x2f6feb)).opacity(0.14)
-}
-pub fn status_accent_text() -> Hsla {
-    rgb(0x9dc0ff).into()
+
+/// Subtle popover elevation shadow (mirrors `--elevation-popover`).
+pub fn media_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: Hsla::from(rgb(0x000000)).opacity(0.32),
+        offset: point(px(0.), px(8.)),
+        blur_radius: px(16.),
+        spread_radius: px(-2.),
+        inset: false,
+    }]
 }
 
-/// Applies Twir Beta dark theme tokens to `gpui-component`'s global [`Theme`].
+/// Applies Twir Dashboard Beta tokens to `gpui-component`'s global [`Theme`] (used by `Input` & `Slider`).
 pub fn apply_beta_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.radius = px(6.);
-        theme.radius_lg = px(8.);
+        theme.font_family = ui_font().into();
+        theme.mono_font_family = mono_font().into();
+        theme.radius = RADIUS_SM;
+        theme.radius_lg = RADIUS_LG;
         theme.colors.background = bg_canvas();
         theme.colors.foreground = ink_primary();
-        theme.colors.sidebar = bg_card();
+        theme.colors.sidebar = bg_rail();
         theme.colors.sidebar_foreground = ink_primary();
-        theme.colors.sidebar_border = border_subtle();
+        theme.colors.sidebar_border = border_hairline();
         theme.colors.sidebar_accent = bg_muted();
         theme.colors.sidebar_accent_foreground = ink_primary();
         theme.colors.sidebar_primary = primary();
         theme.colors.sidebar_primary_foreground = ink_primary();
         theme.colors.secondary = bg_muted();
-        theme.colors.secondary_hover = bg_popover();
+        theme.colors.secondary_hover = bg_elevated();
         theme.colors.secondary_active = border_popover();
         theme.colors.secondary_foreground = ink_secondary();
         theme.colors.muted = bg_muted();
         theme.colors.muted_foreground = ink_muted();
-        theme.colors.popover = bg_popover();
+        theme.colors.popover = bg_elevated();
         theme.colors.popover_foreground = ink_primary();
-        theme.colors.accent = bg_accent_hover();
+        theme.colors.accent = bg_hover();
         theme.colors.accent_foreground = ink_primary();
-        theme.colors.border = border_subtle();
-        theme.colors.input = bg_muted();
+        theme.colors.border = border_hairline();
+        theme.colors.input = bg_input();
         theme.colors.ring = primary();
         theme.colors.primary = primary();
         theme.colors.primary_hover = primary_hover();
@@ -144,7 +197,7 @@ pub fn apply_beta_theme(cx: &mut App) {
         theme.colors.danger_foreground = ink_primary();
         theme.colors.slider_bar = primary();
         theme.colors.slider_thumb = ink_primary();
-        theme.colors.switch = bg_popover();
+        theme.colors.switch = bg_elevated();
         theme.colors.switch_thumb = ink_primary();
     });
 }

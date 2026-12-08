@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::RenderImage;
-use image::{Frame, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, Frame, RgbaImage};
 use rodio::cpal::traits::{DeviceTrait as _, HostTrait as _};
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use smallvec::SmallVec;
@@ -27,7 +28,7 @@ use stream_download::{Settings as StreamSettings, StreamDownload};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
@@ -37,10 +38,11 @@ const PCM_CHUNK_SAMPLES: usize = 4_096;
 const PCM_QUEUE_CAPACITY: usize = 64;
 const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
-pub const VIDEO_WIDTH: u32 = 480;
-pub const VIDEO_HEIGHT: u32 = 270;
+pub const VIDEO_WIDTH: u32 = 640;
+pub const VIDEO_HEIGHT: u32 = 360;
 const VIDEO_FPS: f64 = 24.0;
 const VIDEO_FRAME_BYTES: usize = (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 4;
+const OVERLAY_JPEG_QUALITY: u8 = 82;
 const MAX_CACHED_TRACKS: usize = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +245,8 @@ pub struct NativeAudioPlayer {
     tx: mpsc::UnboundedSender<ControlCmd>,
     snapshot_rx: watch::Receiver<PlayerSnapshot>,
     video_frame_rx: watch::Receiver<Option<Arc<RenderImage>>>,
+    overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    latest_jpeg_rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
 }
 
 impl NativeAudioPlayer {
@@ -267,6 +271,8 @@ impl NativeAudioPlayer {
 
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let (video_frame_tx, video_frame_rx) = watch::channel::<Option<Arc<RenderImage>>>(None);
+        let (overlay_frame_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(4);
+        let (latest_jpeg_tx, latest_jpeg_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (audio_tx, audio_rx) = std_mpsc::channel::<AudioThreadCmd>();
@@ -292,6 +298,8 @@ impl NativeAudioPlayer {
             audio_tx,
             snapshot_tx,
             video_frame_tx,
+            overlay_frame_tx.clone(),
+            latest_jpeg_tx,
             event_tx,
             bin_dir,
             cache_dir,
@@ -305,6 +313,8 @@ impl NativeAudioPlayer {
                 tx: ctrl_tx,
                 snapshot_rx,
                 video_frame_rx,
+                overlay_frame_tx,
+                latest_jpeg_rx,
             },
             event_rx,
         )
@@ -317,6 +327,21 @@ impl NativeAudioPlayer {
     /// Returns the latest decoded GPU video frame if one arrived since the last read.
     pub fn latest_video_frame(&self) -> Option<Arc<RenderImage>> {
         self.video_frame_rx.borrow().clone()
+    }
+
+    /// Subscribes to live audio-clock-paced JPEG video frames for local OBS browser sources.
+    pub fn subscribe_overlay_frames(&self) -> broadcast::Receiver<Arc<Vec<u8>>> {
+        self.overlay_frame_tx.subscribe()
+    }
+
+    /// Returns the most recent JPEG frame encoded for OBS, if any.
+    pub fn latest_overlay_jpeg(&self) -> Option<Arc<Vec<u8>>> {
+        self.latest_jpeg_rx.borrow().clone()
+    }
+
+    /// Number of currently connected OBS browser-source video stream clients.
+    pub fn overlay_viewer_count(&self) -> usize {
+        self.overlay_frame_tx.receiver_count()
     }
 
     pub fn play(&self, video_id: String, start_position_secs: f64) {
@@ -373,6 +398,8 @@ async fn run_control_loop(
     audio_tx: std_mpsc::Sender<AudioThreadCmd>,
     snapshot_tx: watch::Sender<PlayerSnapshot>,
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+    overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
     event_tx: mpsc::UnboundedSender<PlayerEvent>,
     bin_dir: PathBuf,
     cache_dir: PathBuf,
@@ -385,18 +412,19 @@ async fn run_control_loop(
     let mut active_video_id: Option<String> = None;
     let mut prefetch_in_flight: Option<(String, tokio::task::JoinHandle<()>)> = None;
 
-    let cancel_active =
-        |task: &mut Option<tokio::task::JoinHandle<()>>,
-         clock: &mut Option<Arc<PlaybackClock>>,
-         frame_tx: &watch::Sender<Option<Arc<RenderImage>>>| {
-            if let Some(c) = clock.take() {
-                c.cancelled.store(true, Ordering::Relaxed);
-            }
-            if let Some(handle) = task.take() {
-                handle.abort();
-            }
-            let _ = frame_tx.send(None);
-        };
+    let cancel_active = |task: &mut Option<tokio::task::JoinHandle<()>>,
+                         clock: &mut Option<Arc<PlaybackClock>>,
+                         frame_tx: &watch::Sender<Option<Arc<RenderImage>>>,
+                         jpeg_tx: &watch::Sender<Option<Arc<Vec<u8>>>>| {
+        if let Some(c) = clock.take() {
+            c.cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
+        let _ = frame_tx.send(None);
+        let _ = jpeg_tx.send(None);
+    };
 
     while let Some(cmd) = ctrl_rx.recv().await {
         match cmd {
@@ -427,11 +455,18 @@ async fn run_control_loop(
                 video_id,
                 start_position_secs,
             } => {
-                cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
+                cancel_active(
+                    &mut active_task,
+                    &mut active_clock,
+                    &video_frame_tx,
+                    &latest_jpeg_tx,
+                );
                 let _ = audio_tx.send(AudioThreadCmd::Stop);
 
                 let Some(ytdlp) = locate_ytdlp(&ytdlp_override, &bin_dir) else {
-                    let msg = "yt-dlp not found — install yt-dlp or click 'Install yt-dlp' in App & Updates".to_owned();
+                    let msg =
+                        "yt-dlp not found — install yt-dlp or click 'Install yt-dlp' in Settings"
+                            .to_owned();
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = Some(video_id.clone());
                         snap.status = PlaybackStatus::Error(msg);
@@ -457,8 +492,10 @@ async fn run_control_loop(
                 let audio_tx_clone = audio_tx.clone();
                 let snap_tx_clone = snapshot_tx.clone();
                 let frame_tx_clone = video_frame_tx.clone();
+                let overlay_tx_clone = overlay_frame_tx.clone();
+                let latest_jpeg_clone = latest_jpeg_tx.clone();
                 let ev_tx_clone = event_tx.clone();
-                let use_video = video_enabled;
+                let use_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
                 let cached = cached_media_path(&cache_dir, &video_id);
                 let cached_file = cached.is_file().then_some(cached);
                 let cache_dir_clone = cache_dir.clone();
@@ -476,6 +513,8 @@ async fn run_control_loop(
                             clock,
                             audio_tx_clone,
                             frame_tx_clone,
+                            overlay_tx_clone,
+                            latest_jpeg_clone,
                         )
                         .await
                     } else {
@@ -514,7 +553,12 @@ async fn run_control_loop(
                 let _ = audio_tx.send(AudioThreadCmd::Resume);
             }
             ControlCmd::Stop => {
-                cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
+                cancel_active(
+                    &mut active_task,
+                    &mut active_clock,
+                    &video_frame_tx,
+                    &latest_jpeg_tx,
+                );
                 active_video_id = None;
                 let _ = audio_tx.send(AudioThreadCmd::Stop);
             }
@@ -528,7 +572,12 @@ async fn run_control_loop(
             ControlCmd::Seek(secs) => {
                 if let Some(vid) = active_video_id.clone() {
                     let _ = audio_tx.send(AudioThreadCmd::Stop);
-                    cancel_active(&mut active_task, &mut active_clock, &video_frame_tx);
+                    cancel_active(
+                        &mut active_task,
+                        &mut active_clock,
+                        &video_frame_tx,
+                        &latest_jpeg_tx,
+                    );
                     // Re-start pipeline at the new seek offset for accurate A/V sync.
                     let Some(ytdlp) = locate_ytdlp(&ytdlp_override, &bin_dir) else {
                         continue;
@@ -540,8 +589,10 @@ async fn run_control_loop(
                     let audio_tx_clone = audio_tx.clone();
                     let snap_tx_clone = snapshot_tx.clone();
                     let frame_tx_clone = video_frame_tx.clone();
+                    let overlay_tx_clone = overlay_frame_tx.clone();
+                    let latest_jpeg_clone = latest_jpeg_tx.clone();
                     let ev_tx_clone = event_tx.clone();
-                    let use_video = video_enabled;
+                    let use_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
                     let cached = cached_media_path(&cache_dir, &vid);
                     let cached_file = cached.is_file().then_some(cached);
                     let cache_dir_clone = cache_dir.clone();
@@ -563,6 +614,8 @@ async fn run_control_loop(
                                 clock,
                                 audio_tx_clone,
                                 frame_tx_clone,
+                                overlay_tx_clone,
+                                latest_jpeg_clone,
                             )
                             .await
                         } else {
@@ -636,6 +689,8 @@ async fn run_ffmpeg_av_pipeline(
     clock: Arc<PlaybackClock>,
     audio_tx: std_mpsc::Sender<AudioThreadCmd>,
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+    overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
 ) -> Result<()> {
     let audio_listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -898,6 +953,7 @@ async fn run_ffmpeg_av_pipeline(
     let video_task = tokio::spawn(async move {
         let mut frame_index: u64 = 0;
         let mut frame_buf = vec![0u8; VIDEO_FRAME_BYTES];
+        let mut rgb_buf = vec![0u8; (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 3];
 
         loop {
             if video_clock.is_cancelled() {
@@ -919,6 +975,12 @@ async fn run_ffmpeg_av_pipeline(
                         Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(rgba), 1)));
                     let _ = video_frame_tx.send(Some(render_img));
                 }
+                broadcast_overlay_jpeg(
+                    &frame_buf,
+                    &mut rgb_buf,
+                    &overlay_frame_tx,
+                    &latest_jpeg_tx,
+                );
                 continue;
             }
 
@@ -952,6 +1014,7 @@ async fn run_ffmpeg_av_pipeline(
                     Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(rgba), 1)));
                 let _ = video_frame_tx.send(Some(render_img));
             }
+            broadcast_overlay_jpeg(&frame_buf, &mut rgb_buf, &overlay_frame_tx, &latest_jpeg_tx);
         }
     });
 
@@ -969,6 +1032,36 @@ async fn run_ffmpeg_av_pipeline(
         tracing::debug!(?exit, "ffmpeg exited non-zero after playback");
     }
     Ok(())
+}
+
+/// Encodes a BGRA frame into JPEG and broadcasts it only when at least one OBS Browser Source
+/// client is connected (`receiver_count() > 0`), avoiding CPU work when unused.
+fn broadcast_overlay_jpeg(
+    bgra: &[u8],
+    rgb_buf: &mut [u8],
+    overlay_tx: &broadcast::Sender<Arc<Vec<u8>>>,
+    latest_jpeg_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+) {
+    if overlay_tx.receiver_count() == 0 {
+        return;
+    }
+    let (dst_chunks, _) = rgb_buf.as_chunks_mut::<3>();
+    let (src_chunks, _) = bgra.as_chunks::<4>();
+    for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        dst[0] = src[2]; // R
+        dst[1] = src[1]; // G
+        dst[2] = src[0]; // B
+    }
+    let mut jpeg = Vec::with_capacity(48 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, OVERLAY_JPEG_QUALITY);
+    if encoder
+        .encode(rgb_buf, VIDEO_WIDTH, VIDEO_HEIGHT, ExtendedColorType::Rgb8)
+        .is_ok()
+    {
+        let arc = Arc::new(jpeg);
+        let _ = latest_jpeg_tx.send(Some(Arc::clone(&arc)));
+        let _ = overlay_tx.send(arc);
+    }
 }
 
 fn break_if_cancelled(clock: &PlaybackClock) -> bool {
@@ -1531,6 +1624,8 @@ mod tests {
         let clock = Arc::new(PlaybackClock::new(104.0));
         let (audio_tx, audio_rx) = std_mpsc::channel();
         let (frame_tx, mut frame_rx) = watch::channel(None);
+        let (overlay_tx, _) = broadcast::channel(4);
+        let (latest_jpeg_tx, _) = watch::channel(None);
 
         let clock_clone = Arc::clone(&clock);
         let task = tokio::spawn(async move {
@@ -1545,6 +1640,8 @@ mod tests {
                 clock_clone,
                 audio_tx,
                 frame_tx,
+                overlay_tx,
+                latest_jpeg_tx,
             )
             .await;
         });

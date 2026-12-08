@@ -1,12 +1,13 @@
-//! Twir Beta-styled Global Hotkeys settings page.
+//! Twir Dashboard Beta Global Hotkeys settings screen.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use crate::hotkeys::{HotkeyAction, HotkeysStatus, is_linux_wayland_session};
 
+use super::components::{
+    BadgeTone, BtnVariant, action_btn, beta_input, icon_btn, keycap_preview, pill_badge,
+    section_panel, toggle_switch,
+};
 use super::{TwirDesktopApp, theme};
 
 impl TwirDesktopApp {
@@ -15,42 +16,37 @@ impl TwirDesktopApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                Button::new("reset-hotkeys-defaults")
-                    .ghost()
-                    .label("Reset Defaults")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reset_hotkeys_defaults(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("save-hotkeys")
-                    .primary()
-                    .label("Save Hotkeys")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_hotkeys(cx);
-                    })),
-            )
+            .child(action_btn(
+                "reset-hotkeys-defaults",
+                BtnVariant::Ghost,
+                Some("rotate-ccw"),
+                "Reset Defaults",
+                cx.listener(|this, _, window, cx| {
+                    this.reset_hotkeys_defaults(window, cx);
+                }),
+            ))
+            .child(action_btn(
+                "save-hotkeys",
+                BtnVariant::Primary,
+                Some("check"),
+                "Save Hotkeys",
+                cx.listener(|this, _, _, cx| {
+                    this.save_hotkeys(cx);
+                }),
+            ))
             .into_any_element();
 
-        let header = self.render_beta_page_header(
+        let header = self.render_page_header(
             "Global Hotkeys",
-            "Control Song Requests playback, volume, and intake from anywhere on your desktop.",
-            None,
+            "Control playback, volume, and viewer requests from anywhere on your desktop.",
             Some(header_actions),
         );
 
         let status = self.hotkeys.status();
-        let (badge_bg, badge_fg) = match status {
-            HotkeysStatus::Active(n) if *n > 0 => {
-                (theme::status_success_bg(), theme::status_success_text())
-            }
-            HotkeysStatus::Active(_) | HotkeysStatus::Disabled => {
-                (theme::bg_muted(), theme::ink_muted())
-            }
-            HotkeysStatus::Unavailable(_) => {
-                (theme::status_warning_bg(), theme::status_warning_text())
-            }
+        let status_tone = match status {
+            HotkeysStatus::Active(n) if *n > 0 => BadgeTone::Success,
+            HotkeysStatus::Active(_) | HotkeysStatus::Disabled => BadgeTone::Neutral,
+            HotkeysStatus::Unavailable(_) => BadgeTone::Warning,
         };
 
         let platform_note: Option<&'static str> = match status {
@@ -69,6 +65,8 @@ impl TwirDesktopApp {
             rows = rows.child(self.render_hotkey_row(action, is_last, cx));
         }
 
+        let enabled = self.config.hotkeys.enabled;
+
         div()
             .flex_1()
             .h_full()
@@ -80,77 +78,51 @@ impl TwirDesktopApp {
                 div()
                     .id("hotkeys-scroll")
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .px_6()
-                    .py_5()
+                    .pt_5()
+                    .pb_6()
                     .overflow_y_scroll()
                     .children(self.render_banner())
                     .child(
-                        beta_section("Registration Status").child(
+                        section_panel(
+                            "Global Listener",
+                            Some("Register OS-wide media shortcuts while Twir is in the background."),
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(pill_badge(status.label(), status_tone, true))
+                                    .child(toggle_switch(
+                                        "hotkeys-enabled",
+                                        enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_hotkeys_enabled(!enabled, cx);
+                                        }),
+                                    ))
+                                    .into_any_element(),
+                            ),
+                        )
+                        .children(platform_note.map(|note| {
                             div()
-                                .p_4()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(
-                                            Switch::new("hotkeys-enabled")
-                                                .label("Enable Global Hotkeys")
-                                                .checked(self.config.hotkeys.enabled)
-                                                .on_click(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
-                                                        this.toggle_hotkeys_enabled(*checked, cx);
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(badge_bg)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(badge_fg)
-                                                .child(status.label()),
-                                        ),
-                                )
-                                .children(platform_note.map(|note| {
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
-                                        .bg(theme::bg_muted())
-                                        .border_1()
-                                        .border_color(theme::border_popover())
-                                        .text_xs()
-                                        .text_color(theme::ink_secondary())
-                                        .child(note)
-                                })),
-                        ),
+                                .px_4()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme::ink_muted())
+                                .child(note)
+                        })),
                     )
                     .child(
-                        beta_section("Song Request Keybinds")
-                            .child(
-                                div()
-                                    .px_4()
-                                    .py_3()
-                                    .border_b_1()
-                                    .border_color(theme::border_subtle())
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child(
-                                        "Use modifiers (Ctrl, Shift, Alt, Super/Cmd) + a key (e.g. Ctrl+Shift+Space, Super+Shift+F9) or standalone media keys (MediaPlayPause, MediaTrackNext). Leave empty to unbind, then click Save Hotkeys.",
-                                    ),
-                            )
-                            .child(rows),
+                        section_panel(
+                            "Keybindings",
+                            Some("Modifiers (Ctrl, Shift, Alt, Super/Cmd) + key, or media keys like MediaPlayPause."),
+                            None,
+                        )
+                        .child(rows),
                     ),
             )
     }
@@ -168,6 +140,8 @@ impl TwirDesktopApp {
             .or_else(|| self.hotkeys.binding_error(action))
             .map(ToOwned::to_owned);
 
+        let current_combo = self.hotkey_input(action).read(cx).value().to_string();
+
         let mut row = div()
             .w_full()
             .px_4()
@@ -178,7 +152,7 @@ impl TwirDesktopApp {
             .gap_4();
 
         if !is_last {
-            row = row.border_b_1().border_color(theme::border_subtle());
+            row = row.border_b_1().border_color(theme::border_hairline());
         }
 
         row.child(
@@ -187,13 +161,20 @@ impl TwirDesktopApp {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink_primary())
-                        .child(action.label()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::ink_primary())
+                                .child(action.label()),
+                        )
+                        .child(keycap_preview(&current_combo)),
                 )
                 .child(
                     div()
@@ -211,44 +192,25 @@ impl TwirDesktopApp {
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
-                        .w(px(236.))
-                        .child(Input::new(self.hotkey_input(action))),
+                        .w(px(210.))
+                        .child(beta_input(self.hotkey_input(action))),
                 )
-                .child(
-                    Button::new(("clear-hotkey", action.index()))
-                        .ghost()
-                        .label("Clear")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.clear_hotkey_input(action, window, cx);
-                        })),
-                ),
+                .child(icon_btn(
+                    ("clear-hotkey", action.index()),
+                    "x",
+                    28.,
+                    14.,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.clear_hotkey_input(action, window, cx);
+                    }),
+                )),
         )
     }
-}
-
-fn beta_section(title: &str) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .rounded_lg()
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .child(
-            div()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::ink_primary())
-                .child(title.to_owned()),
-        )
 }
