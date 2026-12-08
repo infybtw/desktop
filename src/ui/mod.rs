@@ -30,8 +30,8 @@ use crate::lyrics::{self, LyricsTrack};
 use crate::oauth;
 use crate::overlay_server::{OverlayMetadata, OverlayServerHandle};
 use crate::player::{
-    NativeAudioPlayer, PlaybackStatus, PlayerEvent, PlayerSnapshot, download_managed_ytdlp,
-    list_output_devices,
+    COOKIES_SOURCE_FILE, NativeAudioPlayer, PlaybackFailureKind, PlaybackStatus, PlayerEvent,
+    PlayerSnapshot, download_managed_ytdlp, list_output_devices,
 };
 use crate::twir_api::{
     FallbackPlaylistSearchItem, FallbackPlaylistSettings, FallbackPlaylistView, NowPlayingTrack,
@@ -133,6 +133,11 @@ enum BgEvent {
     YtdlpInstalled(Result<String, String>),
     UpdateStatus(UpdateStatus),
     RequestImmediateSync,
+    TrackFailed {
+        video_id: String,
+        kind: PlaybackFailureKind,
+        reason: String,
+    },
     ActionError(String),
 }
 
@@ -213,6 +218,8 @@ pub struct TwirDesktopApp {
     pub(crate) last_synced_video_id: Option<String>,
     pub(crate) last_synced_playing: bool,
     auto_start_attempted: Option<String>,
+    consecutive_playback_failures: u32,
+    last_failed_video_id: Option<String>,
     position_sync_counter: u32,
 
     // Reusable GPUI component states
@@ -292,10 +299,12 @@ impl TwirDesktopApp {
             rt.handle(),
             store.bin_dir(),
             store.media_cache_dir(),
+            store.youtube_cookies_path(),
             config.volume,
             config.video_enabled,
             config.audio_output_device.clone(),
             config.ytdlp_path.clone(),
+            config.youtube_cookies_browser.clone(),
         );
         let overlay = OverlayServerHandle::spawn(rt.handle(), audio.clone());
         let output_devices = list_output_devices();
@@ -319,11 +328,17 @@ impl TwirDesktopApp {
                         )
                         .await;
                     }
-                    PlayerEvent::TrackFailed { video_id, reason } => {
-                        tracing::warn!(video_id = %video_id, error = %reason, "local playback failed");
-                        let _ = event_bg_tx.send(BgEvent::ActionError(format!(
-                            "Playback error ({video_id}): {reason}"
-                        )));
+                    PlayerEvent::TrackFailed {
+                        video_id,
+                        kind,
+                        reason,
+                    } => {
+                        tracing::warn!(video_id = %video_id, ?kind, error = %reason, "local playback failed");
+                        let _ = event_bg_tx.send(BgEvent::TrackFailed {
+                            video_id,
+                            kind,
+                            reason,
+                        });
                     }
                 }
             }
@@ -477,6 +492,10 @@ impl TwirDesktopApp {
                         app.handle_bg_event(ev, cx);
                     }
                     app.audio_snapshot = app.audio.snapshot();
+                    if app.audio_snapshot.status == PlaybackStatus::Playing {
+                        app.consecutive_playback_failures = 0;
+                        app.last_failed_video_id = None;
+                    }
                     app.discord_status = app.discord.status();
                     app.poll_video_frame();
                     app.update_lyrics_animation();
@@ -611,6 +630,8 @@ impl TwirDesktopApp {
             last_synced_video_id: None,
             last_synced_playing: false,
             auto_start_attempted: None,
+            consecutive_playback_failures: 0,
+            last_failed_video_id: None,
             position_sync_counter: 0,
             origin_input,
             client_id_input,
@@ -907,6 +928,13 @@ impl TwirDesktopApp {
             BgEvent::RequestImmediateSync => {
                 self.trigger_background_sync();
             }
+            BgEvent::TrackFailed {
+                video_id,
+                kind,
+                reason,
+            } => {
+                self.handle_track_failed(video_id, kind, reason);
+            }
             BgEvent::ActionError(err) => {
                 self.banner_error = Some(err);
             }
@@ -1002,16 +1030,7 @@ impl TwirDesktopApp {
             return;
         }
         let duration = self.current_track_duration_secs();
-        let pos = if self.audio_snapshot.status == PlaybackStatus::Playing
-            || self.audio_snapshot.status == PlaybackStatus::Paused
-        {
-            self.audio_snapshot.position_secs
-        } else {
-            self.remote_playback
-                .as_ref()
-                .map(|p| p.position)
-                .unwrap_or(0.0)
-        };
+        let pos = self.live_playback_position_secs();
         let target_permille = if duration > 0 {
             ((pos / duration as f64).clamp(0.0, 1.0) * 1000.0).round() as i32
         } else {
@@ -1074,6 +1093,154 @@ impl TwirDesktopApp {
             self.audio.play(remote.video_id.clone(), pos);
         }
         cx.notify();
+    }
+
+    pub(crate) fn select_youtube_cookies_browser(&mut self, browser: &str, cx: &mut Context<Self>) {
+        let normalized = browser.trim().to_owned();
+        if self.config.youtube_cookies_browser == normalized {
+            return;
+        }
+        self.config.youtube_cookies_browser = normalized.clone();
+        let _ = self.store.save_config(&self.config);
+        self.audio.set_cookies_browser(normalized.clone());
+        self.consecutive_playback_failures = 0;
+        self.last_failed_video_id = None;
+        self.banner_error = None;
+        self.banner_info = Some(if normalized.is_empty() {
+            "Disabled yt-dlp browser cookies.".to_owned()
+        } else if normalized == COOKIES_SOURCE_FILE {
+            "Using saved cookies.txt for YouTube playback.".to_owned()
+        } else {
+            format!("Using {normalized} cookies for YouTube playback.")
+        });
+        if let Some(remote) = &self.remote_playback
+            && remote.is_playing
+            && self.config.local_audio_enabled
+            && self.has_desktop_playback_lease()
+            && matches!(self.audio_snapshot.status, PlaybackStatus::Error(_))
+        {
+            self.audio.play(remote.video_id.clone(), remote.position);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn paste_youtube_cookies_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| !text.trim().is_empty())
+        else {
+            self.banner_error = Some(
+                "Clipboard is empty — copy your YouTube cookies.txt or Cookie header first."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+
+        match self.store.save_youtube_cookies(&raw) {
+            Ok(count) => {
+                self.config.youtube_cookies_browser = COOKIES_SOURCE_FILE.to_owned();
+                let _ = self.store.save_config(&self.config);
+                self.audio
+                    .set_cookies_browser(COOKIES_SOURCE_FILE.to_owned());
+                self.consecutive_playback_failures = 0;
+                self.last_failed_video_id = None;
+                self.banner_error = None;
+                self.banner_info = Some(format!(
+                    "Saved {count} YouTube cookies — active for yt-dlp playback."
+                ));
+                if let Some(remote) = &self.remote_playback
+                    && remote.is_playing
+                    && self.config.local_audio_enabled
+                    && self.has_desktop_playback_lease()
+                    && matches!(self.audio_snapshot.status, PlaybackStatus::Error(_))
+                {
+                    self.audio.play(remote.video_id.clone(), remote.position);
+                }
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Could not import cookies: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_youtube_cookies(&mut self, cx: &mut Context<Self>) {
+        let _ = self.store.clear_youtube_cookies();
+        if self.config.youtube_cookies_browser == COOKIES_SOURCE_FILE {
+            self.config.youtube_cookies_browser.clear();
+            let _ = self.store.save_config(&self.config);
+            self.audio.set_cookies_browser(String::new());
+        }
+        self.banner_info = Some("Cleared saved YouTube cookies.".to_owned());
+        cx.notify();
+    }
+
+    fn handle_track_failed(&mut self, video_id: String, kind: PlaybackFailureKind, reason: String) {
+        if self.last_failed_video_id.as_deref() == Some(video_id.as_str()) {
+            return;
+        }
+        let is_current = self
+            .remote_playback
+            .as_ref()
+            .is_some_and(|p| p.video_id == video_id);
+        if !is_current {
+            return;
+        }
+
+        self.last_failed_video_id = Some(video_id.clone());
+        self.consecutive_playback_failures = self.consecutive_playback_failures.saturating_add(1);
+
+        let track_title = self
+            .remote_playback
+            .as_ref()
+            .filter(|p| p.video_id == video_id && !p.title.trim().is_empty())
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| video_id.clone());
+
+        let stop_loop = match kind {
+            PlaybackFailureKind::YouTubeBotCheck => self.consecutive_playback_failures >= 2,
+            PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
+                self.consecutive_playback_failures >= 3
+            }
+        };
+
+        if stop_loop {
+            self.audio.stop();
+            let api = self.api.clone();
+            let tx = self.bg_tx.clone();
+            self.rt.spawn(async move {
+                let _ = api.song_requests_pause().await;
+                let _ = tx.send(BgEvent::RequestImmediateSync);
+            });
+            self.banner_info = None;
+            self.banner_error = Some(match kind {
+                PlaybackFailureKind::YouTubeBotCheck => {
+                    "YouTube blocked playback (bot check: sign-in required). Open Settings -> Native Media Engine -> YouTube Cookies and pick your browser, or switch output to OBS / Web.".to_owned()
+                }
+                PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
+                    format!("Playback paused after repeated failures ({reason}). Check Settings or skip manually.")
+                }
+            });
+            return;
+        }
+
+        self.banner_info = None;
+        self.banner_error = Some(match kind {
+            PlaybackFailureKind::YouTubeBotCheck => format!(
+                "YouTube bot check blocked \"{track_title}\" — skipping to next track. Pick a browser in Settings -> YouTube Cookies to fix."
+            ),
+            PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
+                format!("Skipped unplayable track \"{track_title}\": {reason}")
+            }
+        });
+
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            skip_unplayable_and_advance_queue(api, tx, video_id).await;
+        });
     }
 
     pub(crate) fn refresh_output_devices(&mut self, cx: &mut Context<Self>) {
@@ -2253,14 +2420,12 @@ impl TwirDesktopApp {
         let current = self.remote_playback.as_ref();
         let current_item =
             current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
-        let position_seconds = if self.audio_snapshot.status == PlaybackStatus::Playing
-            || self.audio_snapshot.status == PlaybackStatus::Paused
-        {
-            self.audio_snapshot.position_secs
+        let position_seconds = self.live_playback_position_secs();
+        let is_playing = if self.has_desktop_playback_lease() && self.config.local_audio_enabled {
+            self.audio_snapshot.status == PlaybackStatus::Playing
         } else {
-            current.map(|p| p.position).unwrap_or(0.0)
+            current.is_some_and(|p| p.is_playing)
         };
-        let is_playing = current.is_some_and(|p| p.is_playing);
         let has_video = self.audio_snapshot.ffmpeg_path.is_some()
             && (self.video_frame.is_some() || self.overlay.viewer_count() > 0);
         let video_id = current
@@ -3085,6 +3250,26 @@ impl TwirDesktopApp {
     }
 }
 
+/// Skips an unplayable track via `/v1/song-requests/skip-unplayable` (falling back to regular
+/// skip) and immediately advances to the next queued or fallback playlist track.
+async fn skip_unplayable_and_advance_queue(
+    api: TwirClient,
+    tx: mpsc::UnboundedSender<BgEvent>,
+    video_id: String,
+) {
+    if let Err(err) = api.song_requests_skip_unplayable(&video_id).await {
+        tracing::debug!(video_id = %video_id, error = %err, "skip-unplayable failed; falling back to skip");
+        if let Err(skip_err) = api.song_requests_skip().await {
+            let _ = tx.send(BgEvent::ActionError(format!(
+                "Could not skip unplayable track: {skip_err}"
+            )));
+            return;
+        }
+    }
+
+    advance_to_next_track(api, tx, Some(video_id)).await;
+}
+
 /// Skips the current track on Twir, then immediately starts the next queued song or enabled
 /// fallback playlist track via `/v1/song-requests/play-next` (falling back to queue-only play
 /// on older servers).
@@ -3098,6 +3283,14 @@ async fn skip_and_advance_queue(
         return;
     }
 
+    advance_to_next_track(api, tx, skipped_video_id).await;
+}
+
+async fn advance_to_next_track(
+    api: TwirClient,
+    tx: mpsc::UnboundedSender<BgEvent>,
+    skipped_video_id: Option<String>,
+) {
     match api.song_requests_play_next().await {
         Ok(_) => {}
         Err(err) if err.is_unsupported_endpoint() => {

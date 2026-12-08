@@ -499,6 +499,21 @@ impl TwirClient {
         Ok(())
     }
 
+    pub async fn song_requests_skip_unplayable(&self, video_id: &str) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            video_id: &'a str,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/skip-unplayable",
+                Some(&Body { video_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn song_requests_set_volume(&self, volume: i64) -> Result<(), ApiError> {
         #[derive(Serialize)]
         struct Body {

@@ -77,11 +77,124 @@ impl Default for PlayerSnapshot {
     }
 }
 
+/// Sentinel value for `youtube_cookies_browser` indicating the user pasted/saved `cookies.txt`.
+pub const COOKIES_SOURCE_FILE: &str = "file";
+
+/// Supported browser options for `yt-dlp --cookies-from-browser`.
+pub const YOUTUBE_COOKIE_BROWSERS: &[(&str, &str)] = &[
+    ("", "Off"),
+    ("chrome", "Chrome"),
+    ("firefox", "Firefox"),
+    ("brave", "Brave"),
+    ("edge", "Edge"),
+    ("chromium", "Chromium"),
+    ("vivaldi", "Vivaldi"),
+    ("opera", "Opera"),
+    ("safari", "Safari"),
+];
+
+/// High-level cause of a media playback failure so the UI can decide how to recover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackFailureKind {
+    /// YouTube refused anonymous extraction ("Sign in to confirm you're not a bot").
+    YouTubeBotCheck,
+    /// Video is unavailable, private, geo-blocked, or age-restricted.
+    VideoUnavailable,
+    /// Any other yt-dlp, ffmpeg, network, or audio-device failure.
+    Other,
+}
+
 /// Asynchronous events emitted by the native media engine.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
-    TrackFinished { video_id: String },
-    TrackFailed { video_id: String, reason: String },
+    TrackFinished {
+        video_id: String,
+    },
+    TrackFailed {
+        video_id: String,
+        kind: PlaybackFailureKind,
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+struct PipelineError {
+    kind: PlaybackFailureKind,
+    message: String,
+}
+
+impl PipelineError {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            kind: PlaybackFailureKind::Other,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for PipelineError {
+    fn from(err: anyhow::Error) -> Self {
+        let (kind, message) = classify_playback_failure("", "", &err.to_string());
+        Self { kind, message }
+    }
+}
+
+impl From<std::io::Error> for PipelineError {
+    fn from(err: std::io::Error) -> Self {
+        Self::other(err.to_string())
+    }
+}
+
+/// Classifies `yt-dlp` / `ffmpeg` error text into a structured failure kind and concise message.
+pub(crate) fn classify_playback_failure(
+    ytdlp_stderr: &str,
+    ffmpeg_stderr: &str,
+    fallback: &str,
+) -> (PlaybackFailureKind, String) {
+    let combined = format!("{ytdlp_stderr}\n{fallback}").to_lowercase();
+    if combined.contains("confirm you") && combined.contains("not a bot") {
+        return (
+            PlaybackFailureKind::YouTubeBotCheck,
+            "YouTube requested sign-in (bot check)".to_owned(),
+        );
+    }
+    if combined.contains("could not copy") && combined.contains("cookie")
+        || combined.contains("failed to decrypt") && combined.contains("cookie")
+        || combined.contains("could not find") && combined.contains("cookies database")
+    {
+        let line = first_error_line(ytdlp_stderr).unwrap_or("Could not read browser cookies");
+        return (PlaybackFailureKind::YouTubeBotCheck, line.to_owned());
+    }
+    if combined.contains("video unavailable")
+        || combined.contains("private video")
+        || combined.contains("has been removed")
+        || combined.contains("members-only")
+        || combined.contains("confirm your age")
+        || combined.contains("not made this video available in your country")
+        || combined.contains("this video is not available")
+    {
+        let line = first_error_line(ytdlp_stderr).unwrap_or("Video is unavailable on YouTube");
+        return (PlaybackFailureKind::VideoUnavailable, line.to_owned());
+    }
+    let detail = first_error_line(ytdlp_stderr)
+        .or_else(|| first_error_line(ffmpeg_stderr))
+        .unwrap_or_else(|| {
+            let trimmed = fallback.trim();
+            if trimmed.is_empty() {
+                "Media stream failed"
+            } else {
+                trimmed
+            }
+        });
+    (PlaybackFailureKind::Other, detail.to_owned())
+}
+
+fn first_error_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("ERROR:").map(str::trim).unwrap_or(line))
 }
 
 /// Shared sample-accurate audio clock used to pace video frames in lockstep with audio.
@@ -236,6 +349,7 @@ enum ControlCmd {
     SetVideoEnabled(bool),
     SetOutputDevice(Option<String>),
     SetYtdlpOverride(String),
+    SetCookiesBrowser(String),
     RefreshTools,
 }
 
@@ -251,14 +365,17 @@ pub struct NativeAudioPlayer {
 
 impl NativeAudioPlayer {
     /// Spawns the audio thread and async media pipelines on `rt`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         bin_dir: PathBuf,
         cache_dir: PathBuf,
+        cookies_file: PathBuf,
         initial_volume: u8,
         initial_video_enabled: bool,
         initial_output_device: Option<String>,
         initial_ytdlp_override: String,
+        initial_cookies_browser: String,
     ) -> (Self, mpsc::UnboundedReceiver<PlayerEvent>) {
         let initial_ytdlp = locate_ytdlp(&initial_ytdlp_override, &bin_dir);
         let initial_ffmpeg = locate_ffmpeg(&bin_dir);
@@ -303,9 +420,11 @@ impl NativeAudioPlayer {
             event_tx,
             bin_dir,
             cache_dir,
+            cookies_file,
             initial_volume.min(100),
             initial_video_enabled,
             initial_ytdlp_override,
+            initial_cookies_browser,
         ));
 
         (
@@ -387,6 +506,10 @@ impl NativeAudioPlayer {
         let _ = self.tx.send(ControlCmd::SetYtdlpOverride(path));
     }
 
+    pub fn set_cookies_browser(&self, browser: String) {
+        let _ = self.tx.send(ControlCmd::SetCookiesBrowser(browser));
+    }
+
     pub fn refresh_ytdlp(&self) {
         let _ = self.tx.send(ControlCmd::RefreshTools);
     }
@@ -403,9 +526,11 @@ async fn run_control_loop(
     event_tx: mpsc::UnboundedSender<PlayerEvent>,
     bin_dir: PathBuf,
     cache_dir: PathBuf,
+    cookies_file: PathBuf,
     mut volume: u8,
     mut video_enabled: bool,
     mut ytdlp_override: String,
+    mut cookies_browser: String,
 ) {
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_clock: Option<Arc<PlaybackClock>> = None;
@@ -444,8 +569,12 @@ async fn run_control_loop(
                 };
                 let cache = cache_dir.clone();
                 let vid = video_id.clone();
+                let cookies = cookies_browser.clone();
+                let cfile = cookies_file.clone();
                 let handle = tokio::spawn(async move {
-                    if let Err(err) = prefetch_to_cache(&ytdlp, &cache, &vid).await {
+                    if let Err(err) =
+                        prefetch_to_cache(&ytdlp, &cache, &vid, &cookies, &cfile).await
+                    {
                         tracing::debug!(video_id = %vid, error = %err, "background prefetch failed");
                     }
                 });
@@ -499,6 +628,8 @@ async fn run_control_loop(
                 let cached = cached_media_path(&cache_dir, &video_id);
                 let cached_file = cached.is_file().then_some(cached);
                 let cache_dir_clone = cache_dir.clone();
+                let cookies_clone = cookies_browser.clone();
+                let cookies_file_clone = cookies_file.clone();
 
                 active_task = Some(tokio::spawn(async move {
                     let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
@@ -508,6 +639,8 @@ async fn run_control_loop(
                             &video_id,
                             cached_file.as_deref(),
                             &cache_dir_clone,
+                            &cookies_clone,
+                            &cookies_file_clone,
                             start_position_secs,
                             vol_f32,
                             clock,
@@ -522,6 +655,8 @@ async fn run_control_loop(
                             &ytdlp,
                             &video_id,
                             cached_file.as_deref(),
+                            &cookies_clone,
+                            &cookies_file_clone,
                             start_position_secs,
                             vol_f32,
                             clock,
@@ -531,12 +666,15 @@ async fn run_control_loop(
                     };
 
                     if let Err(err) = res {
-                        let reason = err.to_string();
-                        tracing::warn!(video_id = %video_id, error = %reason, "media pipeline failed");
+                        tracing::warn!(video_id = %video_id, kind = ?err.kind, error = %err.message, "media pipeline failed");
                         snap_tx_clone.send_modify(|snap| {
-                            snap.status = PlaybackStatus::Error(reason.clone());
+                            snap.status = PlaybackStatus::Error(err.message.clone());
                         });
-                        let _ = ev_tx_clone.send(PlayerEvent::TrackFailed { video_id, reason });
+                        let _ = ev_tx_clone.send(PlayerEvent::TrackFailed {
+                            video_id,
+                            kind: err.kind,
+                            reason: err.message,
+                        });
                     }
                 }));
             }
@@ -596,6 +734,8 @@ async fn run_control_loop(
                     let cached = cached_media_path(&cache_dir, &vid);
                     let cached_file = cached.is_file().then_some(cached);
                     let cache_dir_clone = cache_dir.clone();
+                    let cookies_clone = cookies_browser.clone();
+                    let cookies_file_clone = cookies_file.clone();
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = Some(vid.clone());
                         snap.status = PlaybackStatus::Loading(vid.clone());
@@ -609,6 +749,8 @@ async fn run_control_loop(
                                 &vid,
                                 cached_file.as_deref(),
                                 &cache_dir_clone,
+                                &cookies_clone,
+                                &cookies_file_clone,
                                 secs,
                                 vol_f32,
                                 clock,
@@ -623,6 +765,8 @@ async fn run_control_loop(
                                 &ytdlp,
                                 &vid,
                                 cached_file.as_deref(),
+                                &cookies_clone,
+                                &cookies_file_clone,
                                 secs,
                                 vol_f32,
                                 clock,
@@ -631,13 +775,13 @@ async fn run_control_loop(
                             .await
                         };
                         if let Err(err) = res {
-                            let reason = err.to_string();
                             snap_tx_clone.send_modify(|snap| {
-                                snap.status = PlaybackStatus::Error(reason.clone());
+                                snap.status = PlaybackStatus::Error(err.message.clone());
                             });
                             let _ = ev_tx_clone.send(PlayerEvent::TrackFailed {
                                 video_id: vid,
-                                reason,
+                                kind: err.kind,
+                                reason: err.message,
                             });
                         }
                     }));
@@ -659,6 +803,9 @@ async fn run_control_loop(
                     snap.ytdlp_path = found;
                 });
             }
+            ControlCmd::SetCookiesBrowser(browser) => {
+                cookies_browser = browser.trim().to_owned();
+            }
             ControlCmd::RefreshTools => {
                 let ytdlp = locate_ytdlp(&ytdlp_override, &bin_dir);
                 let ffmpeg = locate_ffmpeg(&bin_dir);
@@ -677,6 +824,17 @@ async fn run_control_loop(
 ///
 /// When streaming an uncached full track (`start_position_secs <= 1.0`), bytes are simultaneously
 /// teed into `cache_dir/{video_id}.mp4` so all subsequent seeks and replays start in <30 ms.
+fn apply_ytdlp_cookies_args(cmd: &mut Command, cookies_browser: &str, cookies_file: &Path) {
+    let source = cookies_browser.trim();
+    if source.eq_ignore_ascii_case(COOKIES_SOURCE_FILE) {
+        if cookies_file.is_file() {
+            cmd.arg("--cookies").arg(cookies_file);
+        }
+    } else if !source.is_empty() {
+        cmd.args(["--cookies-from-browser", source]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_av_pipeline(
     ytdlp_path: &Path,
@@ -684,6 +842,8 @@ async fn run_ffmpeg_av_pipeline(
     video_id: &str,
     cached_file: Option<&Path>,
     cache_dir: &Path,
+    cookies_browser: &str,
+    cookies_file: &Path,
     start_position_secs: f64,
     volume: f32,
     clock: Arc<PlaybackClock>,
@@ -691,7 +851,7 @@ async fn run_ffmpeg_av_pipeline(
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
     overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
-) -> Result<()> {
+) -> std::result::Result<(), PipelineError> {
     let audio_listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .context("bind local audio loopback")?;
@@ -727,6 +887,7 @@ async fn run_ffmpeg_av_pipeline(
             "-f",
             "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
         ]);
+        apply_ytdlp_cookies_args(&mut yt_cmd, cookies_browser, cookies_file);
         // Fast HTTP-range mid-track start: avoids downloading/decoding 0..start_position.
         if start_position_secs > 1.0 {
             yt_cmd.args([
@@ -793,7 +954,11 @@ async fn run_ffmpeg_av_pipeline(
     let mut ff_child = ff_cmd.spawn().context("spawn ffmpeg")?;
     let mut ff_stdout = ff_child.stdout.take().context("missing ffmpeg stdout")?;
 
+    // Signals `audio_listener.accept()` immediately if yt-dlp or ffmpeg exits before connecting.
+    let (startup_abort_tx, mut startup_abort_rx) = watch::channel(false);
+
     // If streaming from yt-dlp, pump yt-dlp stdout -> ffmpeg stdin (and tee full tracks to disk cache).
+    let mut yt_stderr_task: Option<tokio::task::JoinHandle<String>> = None;
     let tee_task = if let Some(mut yt_child) = yt_child_opt {
         let mut yt_stdout = yt_child.stdout.take().context("missing yt-dlp stdout")?;
         let mut yt_stderr = yt_child.stderr.take();
@@ -802,17 +967,19 @@ async fn run_ffmpeg_av_pipeline(
         let should_cache = start_position_secs <= 1.0;
         let cache_dir_owned = cache_dir.to_path_buf();
         let tee_clock = Arc::clone(&clock);
+        let tee_abort_tx = startup_abort_tx.clone();
 
         if let Some(mut err_pipe) = yt_stderr.take() {
             let vid_err = video_id.to_owned();
-            tokio::spawn(async move {
+            yt_stderr_task = Some(tokio::spawn(async move {
                 let mut err_buf = String::new();
                 let _ = err_pipe.read_to_string(&mut err_buf).await;
-                let trimmed = err_buf.trim();
+                let trimmed = err_buf.trim().to_owned();
                 if !trimmed.is_empty() {
                     tracing::warn!(video_id = %vid_err, yt_dlp_stderr = %trimmed, "yt-dlp diagnostic");
                 }
-            });
+                trimmed
+            }));
         }
 
         Some(tokio::spawn(async move {
@@ -855,6 +1022,9 @@ async fn run_ffmpeg_av_pipeline(
             }
             let _ = ff_stdin.shutdown().await;
             let yt_ok = yt_child.wait().await.is_ok_and(|s| s.success());
+            if total_bytes == 0 || (!yt_ok && !tee_clock.is_started()) {
+                let _ = tee_abort_tx.send(true);
+            }
 
             if let Some((tmp_path, mut file)) = cache_file {
                 if completed_cleanly && yt_ok && total_bytes > 32 * 1024 {
@@ -877,24 +1047,34 @@ async fn run_ffmpeg_av_pipeline(
         None
     };
 
-    if let Some(mut ff_stderr) = ff_child.stderr.take() {
+    let ff_stderr_task = ff_child.stderr.take().map(|mut ff_stderr| {
         let vid_log = video_id.to_owned();
         tokio::spawn(async move {
             let mut err_buf = String::new();
             let _ = ff_stderr.read_to_string(&mut err_buf).await;
-            let trimmed = err_buf.trim();
+            let trimmed = err_buf.trim().to_owned();
             if !trimmed.is_empty() {
                 tracing::warn!(video_id = %vid_log, ffmpeg_stderr = %trimmed, "ffmpeg diagnostic");
             }
-        });
-    }
+            trimmed
+        })
+    });
 
     let (pcm_tx, pcm_rx) = std_mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE_CAPACITY);
     let vid_owned = video_id.to_owned();
     let audio_clock = Arc::clone(&clock);
     let audio_task = tokio::spawn(async move {
-        let Ok((mut stream, _)) = audio_listener.accept().await else {
-            return Err(anyhow::anyhow!("ffmpeg never connected to audio loopback"));
+        let mut stream = tokio::select! {
+            accepted = audio_listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(err) => return Err(anyhow::anyhow!("audio loopback accept failed: {err}")),
+            },
+            _ = startup_abort_rx.wait_for(|aborted| *aborted) => {
+                return Err(anyhow::anyhow!("media stream ended before audio started"));
+            }
+            () = tokio::time::sleep(Duration::from_secs(25)) => {
+                return Err(anyhow::anyhow!("timed out waiting for YouTube stream to start"));
+            }
         };
         let mut started = false;
         let mut raw_buf = vec![0u8; PCM_CHUNK_SAMPLES * 4];
@@ -950,6 +1130,7 @@ async fn run_ffmpeg_av_pipeline(
 
     // Video frame reader task synced to the master audio clock.
     let video_clock = Arc::clone(&clock);
+    let video_abort_tx = startup_abort_tx.clone();
     let video_task = tokio::spawn(async move {
         let mut frame_index: u64 = 0;
         let mut frame_buf = vec![0u8; VIDEO_FRAME_BYTES];
@@ -960,6 +1141,9 @@ async fn run_ffmpeg_av_pipeline(
                 break;
             }
             if ff_stdout.read_exact(&mut frame_buf).await.is_err() {
+                if !video_clock.is_started() {
+                    let _ = video_abort_tx.send(true);
+                }
                 break;
             }
             let frame_pts = start_position_secs + (frame_index as f64 / VIDEO_FPS);
@@ -1024,7 +1208,26 @@ async fn run_ffmpeg_av_pipeline(
         let _ = tee.await;
     }
     let status = ff_child.wait().await;
-    audio_res?;
+    let yt_stderr = match yt_stderr_task {
+        Some(handle) => tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let ff_stderr = match ff_stderr_task {
+        Some(handle) => tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    if let Err(err) = audio_res {
+        let (kind, message) = classify_playback_failure(&yt_stderr, &ff_stderr, &err.to_string());
+        return Err(PipelineError { kind, message });
+    }
     if let Ok(exit) = status
         && !exit.success()
         && !clock.is_cancelled()
@@ -1109,15 +1312,18 @@ async fn stream_remaining_pcm(
 
 /// Audio-only fallback pipeline using a cached file or `yt-dlp` → `StreamDownload<ProcessStream>`
 /// → background `rodio::Decoder` → [`BufferedPcmSource`].
+#[allow(clippy::too_many_arguments)]
 async fn run_audio_only_pipeline(
     ytdlp_path: &Path,
     video_id: &str,
     cached_file: Option<&Path>,
+    cookies_browser: &str,
+    cookies_file: &Path,
     start_position_secs: f64,
     volume: f32,
     clock: Arc<PlaybackClock>,
     audio_tx: std_mpsc::Sender<AudioThreadCmd>,
-) -> Result<()> {
+) -> std::result::Result<(), PipelineError> {
     let vid_owned = video_id.to_owned();
     if let Some(file_path) = cached_file.map(Path::to_path_buf) {
         return tokio::task::spawn_blocking(move || -> Result<()> {
@@ -1130,15 +1336,24 @@ async fn run_audio_only_pipeline(
             pump_decoder_to_audio(decoder, vid_owned, volume, clock, audio_tx)
         })
         .await
-        .context("audio decoder thread panicked")?;
+        .context("audio decoder thread panicked")?
+        .map_err(PipelineError::from);
     }
 
     let youtube_url = format!("https://www.youtube.com/watch?v={video_id}");
-    let cmd = YtDlpCommand::new(youtube_url)
+    let mut cmd = YtDlpCommand::new(youtube_url)
         .yt_dlp_path(ytdlp_path.as_os_str())
         .format("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio")
         .into_command()
         .args(["--no-playlist", "--no-warnings"]);
+    let source = cookies_browser.trim();
+    if source.eq_ignore_ascii_case(COOKIES_SOURCE_FILE) {
+        if cookies_file.is_file() {
+            cmd = cmd.args(["--cookies", &cookies_file.to_string_lossy()]);
+        }
+    } else if !source.is_empty() {
+        cmd = cmd.args(["--cookies-from-browser", source]);
+    }
 
     let params = ProcessStreamParams::new(cmd).context("failed to spawn yt-dlp")?;
     let stream = StreamDownload::new::<ProcessStream>(
@@ -1147,7 +1362,10 @@ async fn run_audio_only_pipeline(
         StreamSettings::default().cancel_on_drop(false),
     )
     .await
-    .map_err(|err| anyhow::anyhow!("failed to start yt-dlp audio stream: {err}"))?;
+    .map_err(|err| {
+        let (kind, message) = classify_playback_failure("", "", &err.to_string());
+        PipelineError { kind, message }
+    })?;
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut decoder =
@@ -1159,6 +1377,7 @@ async fn run_audio_only_pipeline(
     })
     .await
     .context("audio decoder thread panicked")?
+    .map_err(PipelineError::from)
 }
 
 fn pump_decoder_to_audio<R>(
@@ -1244,6 +1463,7 @@ fn run_audio_thread(
                                 });
                                 let _ = event_tx.send(PlayerEvent::TrackFailed {
                                     video_id,
+                                    kind: PlaybackFailureKind::Other,
                                     reason: msg,
                                 });
                                 continue;
@@ -1397,7 +1617,13 @@ fn cached_media_path(cache_dir: &Path, video_id: &str) -> PathBuf {
     cache_dir.join(format!("{}.mp4", sanitize_video_id(video_id)))
 }
 
-async fn prefetch_to_cache(ytdlp_path: &Path, cache_dir: &Path, video_id: &str) -> Result<()> {
+async fn prefetch_to_cache(
+    ytdlp_path: &Path,
+    cache_dir: &Path,
+    video_id: &str,
+    cookies_browser: &str,
+    cookies_file: &Path,
+) -> Result<()> {
     std::fs::create_dir_all(cache_dir)?;
     let target = cached_media_path(cache_dir, video_id);
     if target.is_file() {
@@ -1421,9 +1647,9 @@ async fn prefetch_to_cache(ytdlp_path: &Path, cache_dir: &Path, video_id: &str) 
         "--no-part",
         "-f",
         "18/best[height<=480][acodec!=none]/best[acodec!=none]/bestaudio",
-        "-o",
-    ])
-    .arg(&tmp);
+    ]);
+    apply_ytdlp_cookies_args(&mut cmd, cookies_browser, cookies_file);
+    cmd.arg("-o").arg(&tmp);
     if let Some(deno) = locate_bundled_deno() {
         cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
     }
@@ -1616,6 +1842,28 @@ mod tests {
         assert_eq!(src.next(), None);
     }
 
+    #[test]
+    fn classifies_youtube_bot_check_and_unavailable_errors() {
+        let (kind, msg) = classify_playback_failure(
+            "ERROR: [youtube] SRXH9AbT280: Sign in to confirm you’re not a bot. Use --cookies-from-browser",
+            "Error opening input file pipe:0.",
+            "media stream ended before audio started",
+        );
+        assert_eq!(kind, PlaybackFailureKind::YouTubeBotCheck);
+        assert!(msg.to_lowercase().contains("bot check"));
+
+        let (kind, _) = classify_playback_failure(
+            "ERROR: [youtube] abc123: Video unavailable. This video is private",
+            "",
+            "",
+        );
+        assert_eq!(kind, PlaybackFailureKind::VideoUnavailable);
+
+        let (kind, msg) = classify_playback_failure("", "Connection reset by peer", "fallback");
+        assert_eq!(kind, PlaybackFailureKind::Other);
+        assert_eq!(msg, "Connection reset by peer");
+    }
+
     #[tokio::test]
     #[ignore = "requires network, yt-dlp, and ffmpeg"]
     async fn streams_video_and_audio_from_youtube() -> Result<()> {
@@ -1635,6 +1883,8 @@ mod tests {
                 "r6L-GUOAhGo",
                 None,
                 Path::new("/tmp/twir-desktop-test-cache"),
+                "",
+                Path::new("/nonexistent"),
                 104.0,
                 0.5,
                 clock_clone,

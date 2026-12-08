@@ -90,6 +90,9 @@ pub struct AppConfig {
     pub volume: u8,
     /// Optional custom path to the `yt-dlp` binary; auto-detected from PATH if empty.
     pub ytdlp_path: String,
+    /// Optional browser name passed to `yt-dlp --cookies-from-browser` (e.g. `chrome`, `firefox`).
+    #[serde(default)]
+    pub youtube_cookies_browser: String,
     /// Discord Rich Presence enabled toggle.
     pub discord_rpc_enabled: bool,
     /// Discord Application ID used for Rich Presence IPC.
@@ -118,6 +121,7 @@ impl Default for AppConfig {
             audio_output_device: None,
             volume: 50,
             ytdlp_path: String::new(),
+            youtube_cookies_browser: String::new(),
             discord_rpc_enabled: true,
             discord_app_id: env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID)
                 .unwrap_or_default(),
@@ -237,6 +241,39 @@ impl AppStore {
         self.data_dir.join("media_cache")
     }
 
+    pub fn youtube_cookies_path(&self) -> PathBuf {
+        self.data_dir.join("youtube-cookies.txt")
+    }
+
+    pub fn count_saved_youtube_cookies(&self) -> usize {
+        let Ok(raw) = fs::read_to_string(self.youtube_cookies_path()) else {
+            return 0;
+        };
+        raw.lines()
+            .filter(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with('#') && t.split('\t').count() >= 7
+            })
+            .count()
+    }
+
+    /// Validates and saves either a Netscape `cookies.txt` export or a raw `Cookie:` header
+    /// string (from browser DevTools) into `youtube-cookies.txt` with private `0600` permissions.
+    pub fn save_youtube_cookies(&self, raw: &str) -> Result<usize> {
+        let (normalized, count) = normalize_youtube_cookies(raw)?;
+        write_atomic(&self.youtube_cookies_path(), normalized.as_bytes(), true)?;
+        Ok(count)
+    }
+
+    pub fn clear_youtube_cookies(&self) -> Result<()> {
+        let path = self.youtube_cookies_path();
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("remove cookies file {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn load_config(&self) -> AppConfig {
         let path = self.config_path();
         let mut cfg = match fs::read_to_string(&path) {
@@ -284,6 +321,82 @@ impl AppStore {
         }
         Ok(())
     }
+}
+
+fn normalize_youtube_cookies(raw: &str) -> Result<(String, usize)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Clipboard is empty");
+    }
+
+    // Case 1: Netscape cookies.txt (7 tab-separated columns per cookie line).
+    let mut netscape_lines = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            if rest.split('\t').count() >= 7 {
+                netscape_lines.push(line.to_owned());
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.split('\t').count() >= 7 {
+            netscape_lines.push(line.to_owned());
+        }
+    }
+    if !netscape_lines.is_empty() {
+        let count = netscape_lines.len();
+        let mut out = String::from("# Netscape HTTP Cookie File\n");
+        for line in netscape_lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        return Ok((out, count));
+    }
+
+    // Case 2: Raw HTTP `Cookie:` header copied from browser DevTools (e.g. `SID=...; SAPISID=...`).
+    let header_body = trimmed
+        .strip_prefix("cookie:")
+        .or_else(|| trimmed.strip_prefix("Cookie:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let mut converted = Vec::new();
+    for pair in header_body.split(';') {
+        let pair = pair.trim();
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || name.contains(char::is_whitespace)
+            || value.contains('\n')
+            || value.contains('\r')
+            || value.contains('\t')
+        {
+            continue;
+        }
+        converted.push(format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}"));
+    }
+    if !converted.is_empty() {
+        let count = converted.len();
+        let mut out = String::from("# Netscape HTTP Cookie File\n");
+        for line in converted {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        return Ok((out, count));
+    }
+
+    anyhow::bail!(
+        "Unrecognized cookie format — paste a Netscape cookies.txt file or a YouTube Cookie header"
+    );
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
@@ -376,6 +489,18 @@ mod tests {
 
         store.clear_tokens()?;
         assert!(store.load_tokens().is_none());
+
+        let count = store.save_youtube_cookies("Cookie: SID=abc123; SAPISID=xyz789")?;
+        assert_eq!(count, 2);
+        assert_eq!(store.count_saved_youtube_cookies(), 2);
+
+        let netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tLOGIN_INFO\tabc\n";
+        let count2 = store.save_youtube_cookies(netscape)?;
+        assert_eq!(count2, 1);
+        assert_eq!(store.count_saved_youtube_cookies(), 1);
+
+        store.clear_youtube_cookies()?;
+        assert_eq!(store.count_saved_youtube_cookies(), 0);
         Ok(())
     }
 }

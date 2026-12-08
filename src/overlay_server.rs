@@ -588,9 +588,11 @@ mod tests {
             &tokio::runtime::Handle::current(),
             dir.path().join("bin"),
             dir.path().join("cache"),
+            dir.path().join("youtube-cookies.txt"),
             50,
             false,
             None,
+            String::new(),
             String::new(),
         );
 

@@ -4,6 +4,7 @@ use gpui_kit::*;
 
 use crate::config::PresenceSource;
 use crate::discord_rpc::DiscordRpcStatus;
+use crate::player::{COOKIES_SOURCE_FILE, YOUTUBE_COOKIE_BROWSERS};
 use crate::updater::UpdateStatus;
 
 use super::components::{
@@ -211,6 +212,7 @@ impl TwirDesktopApp {
             None => "Not found (bundled automatically in release builds)".to_owned(),
         };
 
+        let saved_cookies_count = self.store.count_saved_youtube_cookies();
         let update_available = matches!(self.update_status, UpdateStatus::Available { .. });
         let overlay_url = self
             .overlay
@@ -402,6 +404,121 @@ impl TwirDesktopApp {
                                 .gap_3()
                                 .child(binary_status_row("yt-dlp", &ytdlp_label, ytdlp_ok))
                                 .child(binary_status_row("ffmpeg", &ffmpeg_label, ffmpeg_ok))
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::ink_muted())
+                                                        .child("YouTube Cookies (fixes bot-check sign-in errors)"),
+                                                )
+                                                .children((saved_cookies_count > 0).then(|| {
+                                                    pill_badge(
+                                                        format!(
+                                                            "cookies.txt · {saved_cookies_count}"
+                                                        ),
+                                                        if self.config.youtube_cookies_browser
+                                                            == COOKIES_SOURCE_FILE
+                                                        {
+                                                            BadgeTone::Success
+                                                        } else {
+                                                            BadgeTone::Neutral
+                                                        },
+                                                        self.config.youtube_cookies_browser
+                                                            == COOKIES_SOURCE_FILE,
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(YOUTUBE_COOKIE_BROWSERS.iter().map(
+                                                    |(id, label)| {
+                                                        let selected =
+                                                            self.config.youtube_cookies_browser == *id;
+                                                        let browser_id = *id;
+                                                        segment_btn(
+                                                            SharedString::from(format!(
+                                                                "yt-cookie-{id}"
+                                                            )),
+                                                            None,
+                                                            label,
+                                                            selected,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.select_youtube_cookies_browser(
+                                                                    browser_id, cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                    },
+                                                ))
+                                                .children((saved_cookies_count > 0).then(|| {
+                                                    segment_btn(
+                                                        "yt-cookie-file",
+                                                        None,
+                                                        "cookies.txt",
+                                                        self.config.youtube_cookies_browser
+                                                            == COOKIES_SOURCE_FILE,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.select_youtube_cookies_browser(
+                                                                COOKIES_SOURCE_FILE,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(action_btn_sm(
+                                                    "paste-yt-cookies-btn",
+                                                    BtnVariant::Secondary,
+                                                    Some("clipboard-paste"),
+                                                    "Paste cookies from Clipboard",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.paste_youtube_cookies_from_clipboard(
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                                .children((saved_cookies_count > 0).then(|| {
+                                                    action_btn_sm(
+                                                        "clear-yt-cookies-btn",
+                                                        BtnVariant::Ghost,
+                                                        Some("trash-2"),
+                                                        "Clear saved",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.clear_youtube_cookies(cx);
+                                                        }),
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::ink_muted())
+                                                .child(
+                                                    "Pick a browser above (Firefox works while open), or copy Netscape cookies.txt / a YouTube Cookie header and click Paste.",
+                                                ),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .pt_1()

@@ -57,6 +57,10 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn live_playback_position_secs(&self) -> f64 {
+        if self.has_desktop_playback_lease() && self.config.local_audio_enabled {
+            // Never fake-advance the seek bar while local audio is loading or failed.
+            return self.audio_snapshot.position_secs.max(0.0);
+        }
         if self.audio_snapshot.status == PlaybackStatus::Playing
             || self.audio_snapshot.status == PlaybackStatus::Paused
         {
@@ -236,6 +240,10 @@ impl TwirDesktopApp {
                     .flex_col()
                     .overflow_hidden()
                     // Subtle top utility strip
+                    .children(
+                        self.render_banner()
+                            .map(|banner| div().px_6().pt_3().child(banner)),
+                    )
                     .child(
                         div()
                             .w_full()
