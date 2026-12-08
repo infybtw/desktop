@@ -28,17 +28,17 @@ jobs:
           - runner: ubuntu-latest
             os_label: Linux x64
             vpk_os: linux
-            channel: linux-x64
+            channel: linux
             exe_name: twir-desktop
           - runner: windows-latest
             os_label: Windows x64
             vpk_os: win
-            channel: win-x64
+            channel: win
             exe_name: twir-desktop.exe
           - runner: macos-latest
             os_label: macOS arm64
             vpk_os: osx
-            channel: osx-arm64
+            channel: osx
             exe_name: twir-desktop
 
     steps:
@@ -90,8 +90,19 @@ jobs:
           TWIR_ORIGIN: ${{ secrets.TWIR_ORIGIN }}
           TWIR_OAUTH_CLIENT_ID: ${{ secrets.TWIR_OAUTH_CLIENT_ID }}
           TWIR_DISCORD_APP_ID: ${{ secrets.TWIR_DISCORD_APP_ID }}
-          TWIR_UPDATE_URL: ${{ secrets.TWIR_UPDATE_URL }}
-        run: cargo build --release
+          TWIR_UPDATE_URL_SECRET: ${{ secrets.TWIR_UPDATE_URL }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+        run: |
+          if [ -n "$TWIR_UPDATE_URL_SECRET" ]; then
+            export TWIR_UPDATE_URL="$TWIR_UPDATE_URL_SECRET"
+          elif [ -n "$S3_ENDPOINT" ] && [ -n "$S3_BUCKET" ]; then
+            export TWIR_UPDATE_URL="${S3_ENDPOINT%/}/${S3_BUCKET}"
+          elif [ -n "$S3_BUCKET" ] && [ -n "$S3_REGION" ]; then
+            export TWIR_UPDATE_URL="https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com"
+          fi
+          cargo build --release
 
       - name: Stage bundled binaries (twir-desktop + yt-dlp + ffmpeg)
         shell: bash
@@ -116,8 +127,13 @@ jobs:
           elif [ "${{ matrix.vpk_os }}" = "osx" ]; then
             curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "$STAGE/yt-dlp"
             chmod +x "$STAGE/yt-dlp" "$STAGE/${{ matrix.exe_name }}"
-            brew install ffmpeg
-            cp "$(which ffmpeg)" "$STAGE/ffmpeg" || true
+            if curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o /tmp/ffmpeg-mac.zip; then
+              unzip -qo /tmp/ffmpeg-mac.zip -d /tmp/ffmpeg-mac
+              cp /tmp/ffmpeg-mac/ffmpeg "$STAGE/ffmpeg"
+              chmod +x "$STAGE/ffmpeg"
+            else
+              echo "Static macOS ffmpeg download failed; packaging audio-only fallback"
+            fi
           fi
 
       - name: Download previous Velopack release from S3 (for delta patches)
@@ -149,6 +165,8 @@ jobs:
 
       - name: Package with Velopack
         shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           vpk "[${{ matrix.vpk_os }}]" pack \
             --packId TwirDesktop \
